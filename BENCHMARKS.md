@@ -41,9 +41,10 @@ the server's own timings. The [RTX 4070 laptop](#on-an-rtx-4070-laptop) had test
 
 ## What was measured
 
-The figures of the RTX Spark are means of two runs with this kernel's version 1.0.1 in the Nibbler server 1.0.0. Those
-of the laptop were measured in the Nibbler server too, with a change that comes after its version 1.0.0: with 1.0.0 the
-laptop's GPU goes to sleep after a request, and the next prompt is answered about 0.2 s later.
+The figures of the RTX Spark are means of two runs with this kernel's version 1.0.1 in the Nibbler server 1.0.0, those
+of files with line numbers with version 1.0.2. The laptop was measured in the Nibbler server too, with a change that
+comes after its version 1.0.0: with 1.0.0 the laptop's GPU goes to sleep after a request, and the next prompt is answered
+about 0.2 s later.
 
 - **The settings:** `slots` 8 and `prompt-4bit`, which changes replies, on the RTX Spark; the standard options on the
   laptop. The drafter was off.
@@ -97,11 +98,12 @@ test has four such styles, and the same file without numbers.
 
 | | With line numbers | Without |
 | --- | ---: | ---: |
-| Rewrite the whole file | 189-203 | 1,166 |
-| Edit two functions | 186-203 | 286 |
+| Rewrite the whole file, one name changed | 568-607 | 1,139 |
+| Edit two functions | 300-308 | 296 |
 
-- **Line numbers cost much of the speed.** The kernel copies what the reply repeats from the prompt word for
-  word, and a number in front of every line ends each copy after one line.
+- **Line numbers do not break the copies.** The kernel also copies from the file as it is without its numbers.
+- **The two rewrites are not the same work.** With line numbers the model changed the name, and a copy stops for a moment
+  at each such place. Without them it returned the file unchanged, although it was asked for the new name.
 
 ## Prefill
 
