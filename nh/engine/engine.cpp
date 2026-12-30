@@ -142,6 +142,7 @@ public:
         r->cache = spec.cache_prompt;
         r->salt.assign(spec.cache_salt);
         r->prediction.assign(spec.prediction.begin(), spec.prediction.end());
+        r->unnumbered.assign(spec.unnumbered.begin(), spec.unnumbered.end());
         r->grammar = spec.grammar;
         r->names = spec.call_names;
         r->one_call = spec.one_call;
@@ -185,7 +186,8 @@ private:
         int32_t top_logprobs = -1;
         bool cache = true;
         std::string salt;
-        std::vector<int32_t> prediction;
+        std::vector<int32_t> prediction, unnumbered;
+        nh::Sources sources() const { return {prediction, unnumbered}; }   // of drafts
         RequestSpec::GrammarSpec grammar;
         std::shared_ptr<const chat::CallNames> names;   // the ids end with the opening of a call whose name is open
         bool one_call = false;
@@ -820,7 +822,7 @@ private:
         if (s.drafter->from_expected()) s.fin.prediction_accepted += kept;
     }
 
-    // A plain step, or a verify step of drafts (copies from the text so far or from the request's prediction, or the
+    // A plain step, or a verify step of drafts (copies from the text so far or from the request's sources, or the
     // draft model's) when nh::RoundDrafter expects it to pay.
     Result<void> step_alone(Slot& s) {
         const Req& r = *s.r;
@@ -828,7 +830,7 @@ private:
         s.logits_row = -1;
         s.kv_ids.push_back(s.round.back());   // runs in this round
         const int most = room(s, nh::Model::max_draft_rows());
-        auto drafted = s.drafter->draft(s.kv_ids, r.prediction, std::max(most, 0), s.draft);
+        auto drafted = s.drafter->draft(s.kv_ids, r.sources(), std::max(most, 0), s.draft);
         if (!drafted) return std::unexpected(drafted.error());
         int k = *drafted;
         if (k > 0 && s.rule.on()) {   // the drafts up to the first the grammar refuses, in a step of a size there is a graph for
@@ -866,7 +868,7 @@ private:
         for (size_t i = 0; i < w.size(); ++i) {
             Slot& s = *w[i];
             s.kv_ids.push_back(s.round.back());
-            have[i] = s.drafter->propose(s.kv_ids, s.r->prediction, room(s, nh::kBatchRows), model, s.draft, s.right);
+            have[i] = s.drafter->propose(s.kv_ids, s.r->sources(), room(s, nh::kBatchRows), model, s.draft, s.right);
             if (s.drafter->from_model()) ask[asked] = s.i, asker[asked++] = i;
         }
         if (asked > 0) {

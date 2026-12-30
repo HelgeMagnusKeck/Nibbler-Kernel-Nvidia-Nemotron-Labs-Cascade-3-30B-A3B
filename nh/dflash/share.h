@@ -128,11 +128,11 @@ public:
     explicit RoundDrafter(Model& m, bool copies = true, bool use_model = true)
         : m_(m), copies_(copies), on_(use_model && m.has_drafter()) {}
     // How many drafts to check next, written to d (at most room); 0: a plain step.
-    Result<int> draft(std::span<const int32_t> h, std::span<const int32_t> expected, int room, int32_t* d) {
+    Result<int> draft(std::span<const int32_t> h, const Sources& more, int room, int32_t* d) {
         pass_ = false;
         room = std::min(room, m_.most_rows() - 1);
         if (room <= 0) return 0;
-        const int copy = copies_ ? text_.draft(h, expected, room, d) : 0;
+        const int copy = copies_ ? text_.draft(h, more, room, d) : 0;
         pass_ = on_ && share_.ask(copy > 0 ? text_.rate() : 0.0f);
         if (!pass_) return copy;
         auto b = m_.draft();
@@ -143,8 +143,8 @@ public:
     }
     // For a step that several requests share: the text's own drafts (Drafter::propose). With `model` it may choose the
     // draft model instead (from_model()): after its pass (Model::draft) take() writes that one's drafts over them.
-    int propose(std::span<const int32_t> h, std::span<const int32_t> expected, int room, bool model, int32_t* d, float* right) {
-        const int k = copies_ && room > 0 ? text_.propose(h, expected, room, d, right) : 0;
+    int propose(std::span<const int32_t> h, const Sources& more, int room, bool model, int32_t* d, float* right) {
+        const int k = copies_ && room > 0 ? text_.propose(h, more, room, d, right) : 0;
         float hope = 0.0f;
         for (int j = 0; j < std::min(k, df::kDDrafts); ++j) hope += right[j];
         pass_ = on_ && model && room > 0 && share_.ask_shared(hope);

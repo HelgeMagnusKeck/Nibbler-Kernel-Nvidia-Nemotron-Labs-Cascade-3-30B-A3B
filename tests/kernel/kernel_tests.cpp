@@ -12,8 +12,10 @@
 #include "engine/log.h"
 #include "kernel/front.h"
 #include "kernel/settings.h"
+#include "nh/draft.h"
 #include "nh/machine.h"
 #include "tests/devdirs.h"
+#include "text/line_numbers.h"
 
 using namespace nibbler;
 using namespace cascade3;
@@ -37,6 +39,69 @@ bool has(std::string_view text, std::string_view part) { return text.find(part) 
 NibStr str(std::string_view s) { return {s.data(), s.size()}; }
 NibError into(std::string& s) {
     return {&s, [](void* to, int32_t, NibStr why) { static_cast<std::string*>(to)->assign(why.data, why.size); }};
+}
+
+// The steps a reply takes when its drafts are copies of the prompt or of `more`; every draft has to be a token.
+int steps_to_copy(std::vector<int32_t> text, const std::vector<int32_t>& reply, const fp4::nh::Sources& more) {
+    fp4::nh::Drafter drafter;
+    int steps = 0;
+    for (size_t at = 0; at < reply.size(); ++steps) {
+        int32_t d[fp4::nh::kCopyRows];
+        const int k = drafter.draft(text, more, fp4::nh::kCopyRows - 1, d);
+        size_t kept = 0;
+        while (kept < static_cast<size_t>(k) && at + kept < reply.size() && d[kept] == reply[at + kept]) ++kept;
+        check(std::all_of(d, d + k, [](int32_t t) { return t >= 0; }), "a draft is a token");
+        drafter.update(k, static_cast<int>(kept));
+        const size_t n = std::min(kept + 1, reply.size() - at);
+        text.insert(text.end(), reply.begin() + static_cast<std::ptrdiff_t>(at), reply.begin() + static_cast<std::ptrdiff_t>(at + n));
+        at += n;
+    }
+    return steps;
+}
+
+// Files shown with line numbers: found, kept without them, and copied from.
+void line_numbers(const CascadeFront& f) {
+    using Runs = std::vector<std::string>;
+    const auto runs = [](std::string_view s) { return fp4::text::without_line_numbers(s); };
+    check(runs("     1\tint x;\n     2\t\n     3\t  y();\n") == Runs{"int x;\n\n  y();\n"}, "cat -n");
+    check(runs("a\n   9\xE2\x86\x92x\r\n  10\xE2\x86\x92 y\r\nb") == Runs{"x\r\n y\r\n"}, "an arrow, one digit more");
+    check(runs("7: a\n8:   b\n9:\n10: c") == Runs{"a\n  b\n\nc"}, "a colon and one space, the last line without an end");
+    check(runs("   1 | a\n   2 | \n   3 |\n4| d\n") == Runs{"a\n\n\nd\n"}, "a bar");
+    check(runs("1\ta\n2\tb\n9\tc\n10\td\n10\te\n11: f\n12: g\n") == Runs{"a\nb\n", "c\nd\n", "f\ng\n"}, "a gap and another style end a file");
+    for (const std::string_view s : {"", "\n", "1. open\n2. close\n", "1: one line\nand prose\n", "1234567890\ta\n1234567891\tb\n",
+                                     "x 1\ta\nx 2\tb\n", "12\n13\n", "12", "3\ta\n2\tb\n"})
+        check(runs(s).empty(), "no file with line numbers: " + std::string(s));
+
+    std::string code, other;
+    for (int i = 0; i < 60; ++i) code += std::format("{}value_{} = combine(left[{}], right[{}]);{}\n", i % 3 ? "    " : "", i * 7, i, i + 3, i % 5 ? "" : "  // step");
+    for (int i = 0; i < 20; ++i) other += std::format("def f{}(x): return x * {}\n", i, i * i);
+    const auto numbered = [](std::string_view s, int style) {
+        std::string out;
+        for (int n = 1; !s.empty(); ++n) {
+            const std::string_view line = s.substr(0, s.find('\n') + 1);
+            s.remove_prefix(line.size());
+            out += style == 0 ? std::format("{:6}\t", n) : style == 1 ? std::format("{:6}\xE2\x86\x92", n) : style == 2 ? std::format("{}: ", n) : std::format("{:4} | ", n);
+            out += line;
+        }
+        return out;
+    };
+    std::vector<int32_t> plain, both;
+    f.encode(code, false, plain);
+    both = plain;
+    both.push_back(-1);
+    f.encode(other, false, both);
+    for (int style = 0; style < 4; ++style) {
+        const auto p = f.prompt("The file:\n\n" + numbered(code, style) + "\nAnother:\n\n" + numbered(other, style) + "\nWrite the first again.\n", false);
+        if (!p) return check(false, "a prompt with line numbers");
+        const auto& kept = static_cast<const CascadePrompt&>(**p).unnumbered;
+        check(kept == both, std::format("style {}: both files are kept without their numbers", style));
+        const std::vector<int32_t> text((*p)->ids.begin(), (*p)->ids.end());
+        const int with = steps_to_copy(text, plain, {.unnumbered = kept}), without = steps_to_copy(text, plain, {});
+        std::printf("line numbers, style %d: %zu tokens written in %d steps, %d without the second text\n", style, plain.size(), with, without);
+        check(with * 3 < without, std::format("style {}: a copy goes on over the line's end", style));
+    }
+    const auto none = f.prompt(code, false);
+    check(none && static_cast<const CascadePrompt&>(**none).unnumbered.empty(), "a file without numbers is not kept twice");
 }
 
 void gpus() {
@@ -266,6 +331,11 @@ void prompts(const CascadeFront& f, const std::string& model) {
     std::vector<int32_t> main;
     f.encode("int main() {}", false, main);
     check(edit && of(edit).prediction == main, "the client's prediction is kept for the drafts");
+    const auto view = f.chat(R"({"messages":[{"role":"user","content":"Look:\n1\tint a;\n2\tint b;\n"}]})", {});
+    std::vector<int32_t> lines;
+    f.encode("int a;\nint b;\n", false, lines);
+    check(view && of(view).unnumbered == lines, "a file with line numbers in a message is kept without them");
+    line_numbers(f);
 
     check(!f.chat("{", {}) && !f.chat(R"({"messages":[{"role":"nobody","content":"x"}]})", {}), "broken requests are refused");
     const auto shown = f.chat(R"({"messages":[{"role":"user","content":"Hello"}]})", {.open_reply = false, .want_text = true});

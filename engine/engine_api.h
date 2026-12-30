@@ -65,6 +65,8 @@ struct RequestSpec {
     // file). Drafts are copied from it as from the text so far; they are only checked against the tokens the model
     // chooses, so the tokens never change. Empty: none.
     std::span<const int32_t> prediction;
+    // The prompt's files without their line numbers, tokenized, -1 between two: also for drafts only.
+    std::span<const int32_t> unnumbered;
     // A forced tool call's name among several (chat/call_names.h): the ids end with the opening "<tool_call>\n<function",
     // and what follows must spell "=" + one of these names + ">". Null: none. Immutable; the engine keeps the pointer
     // until the request is done.
