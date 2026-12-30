@@ -22,6 +22,7 @@
 #include <cstring>
 #include <format>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "engine/log.h"
@@ -33,6 +34,8 @@
 #include "nh/prefill.h"
 #ifdef CASCADE3_N1X
 #include "nh/gemm/gemm_n4.h"
+#else
+#include "nh/gemm/gemm_i8.h"
 #endif
 
 namespace fp4::nh {
@@ -58,123 +61,166 @@ constexpr const char* kPhaseName[ph_count] = {"embed", "norm", "in_proj", "conv"
                                                "combine", "cores wait", "cores add"};
 constexpr int kMaxEvents = 1 << 15;
 
-// The form of a product's X where Sizes::f8 is on: codes [rows][k] and, per row, x_scales(k) bytes of scales. e4m3
-// with a scale per 128 inputs (gemm.h), on the N1X two 4-bit terms with a scale per 16 (gemm_n4.h), or one where the
-// caller says so (Sizes::moe4).
+// Attention in its 8-bit form (Sizes::attn4), on both machines.
+struct AttnForm {
+    bool drift = std::getenv("CASCADE3_NO_ATTN_DRIFT") == nullptr;   // false: a barrier a tile, to compare
+    // Positions p0 .. p1 - 1 of V brought into its form, in `v`, and the attention of n rows from p0 on
+    void x_attn_v(const uint8_t* v8, const uint16_t* vs, int max_ctx, int p0, int p1, uint8_t* v, cudaStream_t s) {
+        v4_decode_rows(v8, vs, p0, p1, v, reinterpret_cast<float*>(v + v4_bytes(max_ctx)), s);
+    }
+    void x_attn(const __half* qkv, const uint8_t* k8, const uint16_t* ks, const uint8_t* v, int max_ctx, int p0, int n, __half* out,
+                void* scratch, cudaStream_t s) {
+        attn_prefill_e4(qkv, kQKV, k8, ks, v, reinterpret_cast<const float*>(v + v4_bytes(max_ctx)), p0, n, out, kQDim, scratch, s, drift);
+    }
+};
+
+// The form of a product's X where Sizes::f8 is on: codes [rows][k] and, per row, x_scales(k) bytes of scales. On the N1X two
+// 4-bit terms with a scale per 16 (gemm_n4.h), or one where the caller says so (Sizes::moe4). On the laptop e4m3 with a
+// scale per 128 inputs (gemm.h), or 8-bit whole numbers with a step per 64 (gemm_i8.h, Sizes::i8).
 #ifdef CASCADE3_N1X
 constexpr bool kN4 = true;
 constexpr bool kAttnF16 = true;   // attention on decoded K and V: the FP16 products cost no more than int8's here (fattn.cu)
-constexpr uint64_t x_scales(int k) { return static_cast<uint64_t>(n4_scales(k)); }
-void x_quant(const __half* in, int ldx, int r, int k, uint8_t* q, uint8_t* sx, cudaStream_t s) { n4_quant_rows(in, ldx, r, k, q, sx, s); }
-void x_norm(const float* x, const float* w, int r, uint8_t* q, uint8_t* sx, cudaStream_t s) { rmsnorm_rows_n4(x, w, r, q, sx, s); }
-void x_norm_router(const float* x, const float* w, const uint16_t* router, int r, uint8_t* q, uint8_t* sx, float*, float* logits,
-                   cudaStream_t s, int terms) {
-    rmsnorm_router_rows_n4(x, w, router, r, q, sx, logits, s, terms);
-}
-void x_conv_scan(const MambaW& w, const __half* z, const float* dt, int r, float* conv, __half* xbc, float* ssm, cudaStream_t s) {
-    mamba_conv_ssd_rows(w, z, dt, kMHeads, r, conv, xbc, ssm, s);
-}
-void x_gated(const MambaW& w, const __half* z, const __half* xbc, int r, uint8_t* q, uint8_t* sx, cudaStream_t s) {
-    gated_norm_rows_n4(w, z, xbc, r, q, sx, s);
-}
-void x_product(const R8& w, const uint8_t* q, const uint8_t* sx, int r, void* y, int ldy, GemmEpi epi, cudaStream_t s,
-               int terms = 2) {
-    gemm_r8_n4(w, q, sx, r, y, ldy, epi, s, terms);
-}
-void x_product_q(const R8& w, const uint8_t* q, const uint8_t* sx, int r, uint8_t* q_out, uint8_t* sx_out, cudaStream_t s,
-                 int terms) {
-    gemm_r8_n4_q(w, q, sx, r, q_out, sx_out, s, terms);
-}
-void x_split(const R8& w, const uint8_t* q, const uint8_t* sx, int r, __half* y, int ldy, int nsplit, float* y2, int ldy2, cudaStream_t s) {
-    gemm_r8_n4_split(w, q, sx, r, y, ldy, nsplit, y2, ldy2, s);
-}
-// The experts' outputs on their way to combine: kOutRow and kOutScales bytes a row, in the N4 form too
-constexpr uint64_t kOutRow = kHidden, kOutScales = x_scales(kHidden);
-void x_grouped_out(const GemmGroup* g, int n, int k, const int* tiles, int nt, const uint8_t* q, const uint8_t* sx, uint8_t* y,
-                   uint8_t* ys, cudaStream_t s, int terms) {
-    gemm_r8_grouped_n4_out(g, n, k, tiles, nt, q, sx, nullptr, y, ys, s, terms);
-}
-void x_combine(float* x, const int* inv, const float* wts, int m, const uint8_t* out, const uint8_t* outs, int c0, int c1, cudaStream_t s) {
-    combine_rows_n4(x, inv, wts, m, out, outs, c0, c1, s);
-}
-// The shared expert's output on its way to the last combine of the layer, which also does the next layer's norm
-void x_product_out(const R8& w, const uint8_t* q, const uint8_t* sx, int r, uint8_t* y, uint8_t* ys, cudaStream_t s, int terms) {
-    gemm_r8_n4_out(w, q, sx, r, y, ys, s, terms);
-}
-void x_combine_norm(float* x, const int* inv, const float* wts, int m, const uint8_t* out, const uint8_t* outs, int c0, int c1,
-                    const uint8_t* y, const uint8_t* ys, const float* w, uint8_t* q, uint8_t* sx, cudaStream_t s) {
-    combine_norm_rows_n4(CombineNorm{x, inv, wts, out, outs, c0, c1, y, ys, w, q, sx}, m, s);
-}
-void x_grouped_q(const GemmGroup* g, int n, int k, const int* tiles, int nt, const uint8_t* q, const uint8_t* sx, const int* gather,
-                 int rows, uint8_t* q_out, uint8_t* sx_out, cudaStream_t s, int terms) {
-    gemm_r8_grouped_n4_q(g, n, k, tiles, nt, q, sx, gather, rows, q_out, sx_out, s, terms);
-}
-// Attention in its 8-bit form (Sizes::attn4): positions p0 .. p1 - 1 of V brought into its form, in `v`, and the
-// attention of n rows from p0 on
-void x_attn_v(const uint8_t* v8, const uint16_t* vs, int max_ctx, int p0, int p1, uint8_t* v, cudaStream_t s) {
-    v4_decode_rows(v8, vs, p0, p1, v, reinterpret_cast<float*>(v + v4_bytes(max_ctx)), s);
-}
-void x_attn(const __half* qkv, const uint8_t* k8, const uint16_t* ks, const uint8_t* v, int max_ctx, int p0, int n, __half* out,
-            void* scratch, cudaStream_t s) {
-    attn_prefill_e4(qkv, kQKV, k8, ks, v, reinterpret_cast<const float*>(v + v4_bytes(max_ctx)), p0, n, out, kQDim, scratch, s);
-}
+struct XForm : AttnForm {
+    static constexpr uint64_t x_scales(int k) { return static_cast<uint64_t>(n4_scales(k)); }
+    void x_quant(const __half* in, int ldx, int r, int k, uint8_t* q, uint8_t* sx, cudaStream_t s) { n4_quant_rows(in, ldx, r, k, q, sx, s); }
+    void x_norm(const float* x, const float* w, int r, uint8_t* q, uint8_t* sx, cudaStream_t s) { rmsnorm_rows_n4(x, w, r, q, sx, s); }
+    void x_norm_router(const float* x, const float* w, const uint16_t* router, int r, uint8_t* q, uint8_t* sx, float*, float* logits,
+                       cudaStream_t s, int terms) {
+        rmsnorm_router_rows_n4(x, w, router, r, q, sx, logits, s, terms);
+    }
+    void x_conv_scan(const MambaW& w, const __half* z, const float* dt, int r, float* conv, __half* xbc, float* ssm, cudaStream_t s) {
+        mamba_conv_ssd_rows(w, z, dt, kMHeads, r, conv, xbc, ssm, s);
+    }
+    // (no cores on the N1X, and its norms and router run over the whole chunk: only parts computed exactly come here)
+    void x_norm_values(const float* x, const float* w, int r, float* y32, __half* y16, uint8_t* q, uint8_t* sx, cudaStream_t s) {
+        rmsnorm_rows_q8(x, w, r, y32, y16, q, reinterpret_cast<float*>(sx), s);
+    }
+    template <class T, class Y>
+    void x_gated(const MambaW& w, const T* z, const Y* xbc, int r, uint8_t* q, uint8_t* sx, cudaStream_t s) {
+        if constexpr (sizeof(T) + sizeof(Y) == 4) gated_norm_rows_n4(w, z, xbc, r, q, sx, s);   // fp32 rows: forms that are off here
+    }
+    void x_product(const R8& w, const uint8_t* q, const uint8_t* sx, int r, void* y, int ldy, GemmEpi epi, cudaStream_t s,
+                   int terms = 2, bool = false) {
+        gemm_r8_n4(w, q, sx, r, y, ldy, epi, s, terms);
+    }
+    void x_product_q(const R8& w, const uint8_t* q, const uint8_t* sx, int r, uint8_t* q_out, uint8_t* sx_out, cudaStream_t s,
+                     int terms) {
+        gemm_r8_n4_q(w, q, sx, r, q_out, sx_out, s, terms);
+    }
+    void x_split(const R8& w, const uint8_t* q, const uint8_t* sx, int r, __half* y, int ldy, int nsplit, float* y2, int ldy2, cudaStream_t s) {
+        gemm_r8_n4_split(w, q, sx, r, y, ldy, nsplit, y2, ldy2, s);
+    }
+    // The experts' outputs on their way to combine: out_row() and out_scales() bytes a row, in the N4 form too
+    static constexpr uint64_t out_row() { return kHidden; }
+    static constexpr uint64_t out_scales() { return static_cast<uint64_t>(n4_scales(kHidden)); }
+    void x_grouped_out(const GemmGroup* g, int n, int k, const int* tiles, int nt, const uint8_t* q, const uint8_t* sx, uint8_t* y,
+                       uint8_t* ys, cudaStream_t s, int terms) {
+        gemm_r8_grouped_n4_out(g, n, k, tiles, nt, q, sx, nullptr, y, ys, s, terms);
+    }
+    void x_combine(float* x, const int* inv, const float* wts, int m, const uint8_t* out, const uint8_t* outs, int c0, int c1, cudaStream_t s) {
+        combine_rows_n4(x, inv, wts, m, out, outs, c0, c1, s);
+    }
+    // The shared expert's output on its way to the last combine of the layer, which also does the next layer's norm
+    void x_product_out(const R8& w, const uint8_t* q, const uint8_t* sx, int r, uint8_t* y, uint8_t* ys, cudaStream_t s, int terms) {
+        gemm_r8_n4_out(w, q, sx, r, y, ys, s, terms);
+    }
+    void x_combine_norm(float* x, const int* inv, const float* wts, int m, const uint8_t* out, const uint8_t* outs, int c0, int c1,
+                        const uint8_t* y, const uint8_t* ys, const float* w, uint8_t* q, uint8_t* sx, cudaStream_t s) {
+        combine_norm_rows_n4(CombineNorm{x, inv, wts, out, outs, c0, c1, y, ys, w, q, sx}, m, s);
+    }
+    void x_grouped_q(const GemmGroup* g, int n, int k, const int* tiles, int nt, const uint8_t* q, const uint8_t* sx, const int* gather,
+                     int rows, uint8_t* q_out, uint8_t* sx_out, cudaStream_t s, int terms) {
+        gemm_r8_grouped_n4_q(g, n, k, tiles, nt, q, sx, gather, rows, q_out, sx_out, s, terms);
+    }
+};
 #else
 constexpr bool kN4 = false;
 constexpr bool kAttnF16 = false;
-constexpr uint64_t x_scales(int k) { return static_cast<uint64_t>((k + 127) / 128) * 4; }
-float* fl(uint8_t* p) { return reinterpret_cast<float*>(p); }
-const float* fl(const uint8_t* p) { return reinterpret_cast<const float*>(p); }
-void x_quant(const __half* in, int ldx, int r, int k, uint8_t* q, uint8_t* sx, cudaStream_t s) { gemm_quant_x8(in, ldx, r, k, q, fl(sx), s); }
-void x_norm(const float* x, const float* w, int r, uint8_t* q, uint8_t* sx, cudaStream_t s) {
-    rmsnorm_rows_q8w(x, w, r, q, fl(sx), nullptr, s);
-}
-void x_norm_router(const float* x, const float* w, const uint16_t* router, int r, uint8_t* q, uint8_t* sx, float* rinv, float* logits,
-                   cudaStream_t s, int) {
-    rmsnorm_rows_q8w(x, w, r, q, fl(sx), rinv, s);
-    router_rows_x(router, x, rinv, w, r, logits, s);
-}
-void x_conv_scan(const MambaW& w, const __half* z, const float* dt, int r, float* conv, __half* xbc, float* ssm, cudaStream_t s) {
-    mamba_conv_rows(w, z, r, conv, xbc, s);
-    mamba_ssd_rows(w, dt, kMHeads, xbc, r, ssm, s);
-}
-void x_gated(const MambaW& w, const __half* z, const __half* xbc, int r, uint8_t* q, uint8_t* sx, cudaStream_t s) {
-    gated_norm_rows_q8(w, z, xbc, r, q, fl(sx), s);
-}
-void x_product(const R8& w, const uint8_t* q, const uint8_t* sx, int r, void* y, int ldy, GemmEpi epi, cudaStream_t s,
-               int = 2) {
-    gemm_r8_f8(w, q, fl(sx), r, y, ldy, epi, s);
-}
-void x_product_q(const R8& w, const uint8_t* q, const uint8_t* sx, int r, uint8_t* q_out, uint8_t* sx_out, cudaStream_t s, int) {
-    gemm_r8_f8_q(w, q, fl(sx), r, q_out, fl(sx_out), s);
-}
-void x_split(const R8& w, const uint8_t* q, const uint8_t* sx, int r, __half* y, int ldy, int nsplit, float* y2, int ldy2, cudaStream_t s) {
-    gemm_r8_f8_split(w, q, fl(sx), r, y, ldy, nsplit, y2, ldy2, s);
-}
-// fp16 outputs: half the bytes of fp32 written here and read again by combine_rows
-constexpr uint64_t kOutRow = kHidden * 2, kOutScales = 0;
-void x_grouped_out(const GemmGroup* g, int n, int k, const int* tiles, int nt, const uint8_t* q, const uint8_t* sx, uint8_t* y,
-                   uint8_t*, cudaStream_t s, int) {
-    gemm_r8_grouped_f8(g, n, k, tiles, nt, q, fl(sx), nullptr, y, n, GemmEpi::store_f16, s);
-}
-void x_combine(float* x, const int* inv, const float* wts, int m, const uint8_t* out, const uint8_t*, int c0, int c1, cudaStream_t s) {
-    combine_rows(x, inv, wts, m, reinterpret_cast<const __half*>(out), c0, c1, s);
-}
-void x_product_out(const R8&, const uint8_t*, const uint8_t*, int, uint8_t*, uint8_t*, cudaStream_t, int) {}   // the N1X's (fuse)
-void x_combine_norm(float*, const int*, const float*, int, const uint8_t*, const uint8_t*, int, int, const uint8_t*, const uint8_t*,
-                    const float*, uint8_t*, uint8_t*, cudaStream_t) {}
-void x_grouped_q(const GemmGroup* g, int n, int k, const int* tiles, int nt, const uint8_t* q, const uint8_t* sx, const int* gather,
-                 int, uint8_t* q_out, uint8_t* sx_out, cudaStream_t s, int) {
-    gemm_r8_grouped_f8_q(g, n, k, tiles, nt, q, fl(sx), gather, q_out, fl(sx_out), s);
-}
-void x_attn_v(const uint8_t*, const uint16_t*, int, int, int, uint8_t*, cudaStream_t) {}   // Sizes::attn4 is the N1X's
-void x_attn(const __half*, const uint8_t*, const uint16_t*, const uint8_t*, int, int, int, __half*, void*, cudaStream_t) {}
+struct XForm : AttnForm {
+    bool i8 = false;
+    static float* fl(uint8_t* p) { return reinterpret_cast<float*>(p); }
+    static const float* fl(const uint8_t* p) { return reinterpret_cast<const float*>(p); }
+    // rows in whole numbers: their steps are where the scales are; relu: relu2 made them, no input is negative
+    static I8Rows rows(const uint8_t* q, const uint8_t* sx, bool relu = false) {
+        return {const_cast<uint8_t*>(q), reinterpret_cast<int*>(const_cast<uint8_t*>(sx)), relu};
+    }
+    uint64_t x_scales(int k) const { return i8 ? static_cast<uint64_t>(i8_stride(k)) * 4 : static_cast<uint64_t>((k + 127) / 128) * 4; }
+    void x_quant(const __half* in, int ldx, int r, int k, uint8_t* q, uint8_t* sx, cudaStream_t s) const {
+        if (i8) gemm_quant_i8(in, ldx, r, k, rows(q, sx), s);
+        else gemm_quant_x8(in, ldx, r, k, q, fl(sx), s);
+    }
+    void x_norm(const float* x, const float* w, int r, uint8_t* q, uint8_t* sx, cudaStream_t s) const {
+        if (i8) rmsnorm_rows_i8(x, w, r, rows(q, sx), nullptr, s);
+        else rmsnorm_rows_q8w(x, w, r, q, fl(sx), nullptr, s);
+    }
+    void x_norm_router(const float* x, const float* w, const uint16_t* router, int r, uint8_t* q, uint8_t* sx, float* rinv, float* logits,
+                       cudaStream_t s, int) const {
+        if (i8) rmsnorm_rows_i8(x, w, r, rows(q, sx), rinv, s);
+        else rmsnorm_rows_q8w(x, w, r, q, fl(sx), rinv, s);
+        router_rows_x(router, x, rinv, w, r, logits, s);
+    }
+    // the norm with its values too: y32, and y16, which whole numbers need (e4m3: null where nobody reads it)
+    void x_norm_values(const float* x, const float* w, int r, float* y32, __half* y16, uint8_t* q, uint8_t* sx, cudaStream_t s) const {
+        if (!i8) return rmsnorm_rows_q8(x, w, r, y32, y16, q, fl(sx), s);
+        rmsnorm_rows(x, w, r, y32, y16, s);
+        gemm_quant_i8(y16, kHidden, r, kHidden, rows(q, sx), s);
+    }
+    void x_conv_scan(const MambaW& w, const __half* z, const float* dt, int r, float* conv, __half* xbc, float* ssm, cudaStream_t s) const {
+        mamba_conv_rows(w, z, r, conv, xbc, s);
+        mamba_ssd_rows(w, dt, kMHeads, xbc, r, ssm, s);
+    }
+    template <class T, class Y>
+    void x_gated(const MambaW& w, const T* z, const Y* xbc, int r, uint8_t* q, uint8_t* sx, cudaStream_t s) const {
+        if (i8) gated_norm_rows_i8(w, z, xbc, r, rows(q, sx), s);
+        else gated_norm_rows_q8(w, z, xbc, r, q, fl(sx), s);
+    }
+    void x_product(const R8& w, const uint8_t* q, const uint8_t* sx, int r, void* y, int ldy, GemmEpi epi, cudaStream_t s,
+                   int = 2, bool relu = false) const {
+        if (i8) gemm_r8_i8(w, rows(q, sx, relu), r, y, ldy, epi, s);
+        else gemm_r8_f8(w, q, fl(sx), r, y, ldy, epi, s);
+    }
+    void x_product_q(const R8& w, const uint8_t* q, const uint8_t* sx, int r, uint8_t* q_out, uint8_t* sx_out, cudaStream_t s, int) const {
+        if (i8) gemm_r8_i8_q(w, rows(q, sx), r, rows(q_out, sx_out, true), s);
+        else gemm_r8_f8_q(w, q, fl(sx), r, q_out, fl(sx_out), s);
+    }
+    void x_split(const R8& w, const uint8_t* q, const uint8_t* sx, int r, __half* y, int ldy, int nsplit, float* y2, int ldy2, cudaStream_t s) const {
+        if (i8) gemm_r8_i8_split(w, rows(q, sx), r, y, ldy, nsplit, y2, ldy2, s);
+        else gemm_r8_f8_split(w, q, fl(sx), r, y, ldy, nsplit, y2, ldy2, s);
+    }
+    // Outputs on their way to combine: fp16, or whole numbers of 8 bits with an fp16 step per 16 (Sizes::i8)
+    uint64_t out_row() const { return i8 ? kHidden : kHidden * 2; }
+    uint64_t out_scales() const { return i8 ? kHidden / 16 * 2 : 0; }
+    void x_grouped_out(const GemmGroup* g, int n, int k, const int* tiles, int nt, const uint8_t* q, const uint8_t* sx, uint8_t* y,
+                       uint8_t* ys, cudaStream_t s, int) const {
+        if (i8) gemm_r8_grouped_i8_out(g, n, k, tiles, nt, rows(q, sx, true), reinterpret_cast<int8_t*>(y), reinterpret_cast<__half*>(ys), s);
+        else gemm_r8_grouped_f8(g, n, k, tiles, nt, q, fl(sx), nullptr, y, n, GemmEpi::store_f16, s);
+    }
+    void x_combine(float* x, const int* inv, const float* wts, int m, const uint8_t* out, const uint8_t* outs, int c0, int c1, cudaStream_t s) const {
+        if (i8) combine_rows_i8(x, inv, wts, m, reinterpret_cast<const int8_t*>(out), reinterpret_cast<const __half*>(outs), c0, c1, s);
+        else combine_rows(x, inv, wts, m, reinterpret_cast<const __half*>(out), c0, c1, s);
+    }
+    void x_product_out(const R8&, const uint8_t*, const uint8_t*, int, uint8_t*, uint8_t*, cudaStream_t, int) {}   // the N1X's (fuse)
+    void x_combine_norm(float*, const int*, const float*, int, const uint8_t*, const uint8_t*, int, int, const uint8_t*, const uint8_t*,
+                        const float*, uint8_t*, uint8_t*, cudaStream_t) {}
+    void x_grouped_q(const GemmGroup* g, int n, int k, const int* tiles, int nt, const uint8_t* q, const uint8_t* sx, const int* gather,
+                     int r, uint8_t* q_out, uint8_t* sx_out, cudaStream_t s, int) const {
+        if (i8) gemm_r8_grouped_i8_q(g, n, k, tiles, nt, rows(q, sx), gather, r, rows(q_out, sx_out, true), s);
+        else gemm_r8_grouped_f8_q(g, n, k, tiles, nt, q, fl(sx), gather, q_out, fl(sx_out), s);
+    }
+};
 #endif
+
+// Sizes::i8: a byte an output of the largest matrix a layer can have in every dense place, and of every expert, wherever
+// it is (experts change places while the model writes; their bytes stay): 13.4 MB, two and a half experts.
+constexpr uint64_t kTopsDense = al(static_cast<uint64_t>(kLayers) * (kMInProj + kHidden));
+constexpr uint64_t kTopsExpert = kInter + kHidden, kTopsExperts = static_cast<uint64_t>(kMoeLayers) * kExperts * kTopsExpert;
 
 struct Layout {
     uint64_t x, xh, logits, ids6, wts6, inv, gather, cmap, counts, offsets, groups, tiles, u, staging, scratch, zx_keep, total;
     uint64_t rinv;   // 1 / rms per row of the MoE norm (rmsnorm_rows_q8w -> router_rows_x)
     // the products' X (Sizes::f8): the MoE input of the whole chunk, a sub-chunk's dense input, a batch's down input
     uint64_t q8, sx8, q8s, sxs, q8r, sxr;
+    uint64_t tops;   // Sizes::i8: the weights' largest scales (R8::top), the dense matrices' and every expert's
     uint64_t sy, sys;   // the N1X: the shared expert's output of the chunk (x_product_out)
     // inside u (never live at the same time): Mamba zx | xbc | y16; attention qkv16 | att16; the router's xn; the
     // shared expert's sh16; a batch's rh16 | out32
@@ -186,7 +232,20 @@ struct Layout {
 // Attention reads K as the kv8 codes.
 bool k8_codes(const PrefillRunner::Sizes& sz) { return sz.kv8 && sz.k8 && sz.pv16 && !kAttnF16; }
 
+// The normalised fp16 rows of one sub-chunk are enough: nothing but the products of the 8-bit forms reads a whole chunk's.
+bool sub_xh(const PrefillRunner::Sizes& sz) { return sz.f8 && !(sz.exact & 12); }
+
+// Sizes::i8 as the helpers know it.
+XForm form([[maybe_unused]] const PrefillRunner::Sizes& sz) {
+    XForm f;
+#ifndef CASCADE3_N1X
+    f.i8 = sz.i8;
+#endif
+    return f;
+}
+
 Layout layout(const PrefillRunner::Sizes& sz, int max_ctx) {
+    const XForm f = form(sz);
     const uint64_t m = static_cast<uint64_t>(sz.max_rows);
     const uint64_t q = static_cast<uint64_t>(sz.sub_rows);
     const uint64_t r = static_cast<uint64_t>(sz.max_batch_rows);
@@ -194,7 +253,7 @@ Layout layout(const PrefillRunner::Sizes& sz, int max_ctx) {
     uint64_t at = 0;
     auto take = [&](uint64_t bytes) { const uint64_t p = at; at += al(bytes); return p; };
     l.x = take(m * kHidden * 4);
-    l.xh = take((sz.f8 ? q : m) * kHidden * 2);   // the FP8 form keeps a sub-chunk's rows only (q8 holds the chunk)
+    l.xh = take((sub_xh(sz) ? q : m) * kHidden * 2);   // the FP8 form keeps a sub-chunk's rows only (q8 holds the chunk)
     l.logits = take(m * kExperts * 4);
     l.ids6 = take(m * kTopK * 4);
     l.wts6 = take(m * kTopK * 4);
@@ -217,13 +276,17 @@ Layout layout(const PrefillRunner::Sizes& sz, int max_ctx) {
     const uint64_t u_attn = l.u_kvt + kvt * al(static_cast<uint64_t>(max_ctx) * kKVDim * 2);
     // the FP8 form: rh16 and f32 outputs only for a verify step's rows (the batches write e4m3 and fp16)
     const uint64_t vr = static_cast<uint64_t>(kMaxRows) * kTopK;
-    l.u_out32 = al((sz.f8 ? vr : r) * kInter * 2);
+    const bool f8x = sz.f8 && !(sz.exact & 8);
+    l.u_out32 = al((f8x ? vr : r) * kInter * 2);
     // the FP8 form: combine_batches batches of outputs (x_grouped_out), or as many as Mamba's or attention's part of u leaves
     // room for (attention's decoded V grows with max_ctx)
-    const uint64_t ob = r * (kOutRow + kOutScales), u_dense = std::max(u_mamba, u_attn);
+    const uint64_t ob = r * (f.out_row() + f.out_scales()), u_dense = std::max(u_mamba, u_attn);
     const uint64_t room = u_dense > l.u_out32 ? (u_dense - l.u_out32) / ob : 0;
-    l.combine = sz.f8 ? static_cast<int>(std::max<uint64_t>(std::max(1, sz.combine_batches), room)) : 1;
-    const uint64_t u_out = sz.f8 ? std::max(al(l.combine * ob), al(vr * kHidden * 4)) : al(r * kHidden * 4);
+    // (as many as fit where that many batches of fp16 outputs would)
+    const uint64_t most = kN4 ? static_cast<uint64_t>(std::max(1, sz.combine_batches))
+                              : static_cast<uint64_t>(std::max(1, sz.combine_batches)) * r * kHidden * 2 / ob;
+    l.combine = sz.f8 ? static_cast<int>(std::max(most, room)) : 1;
+    const uint64_t u_out = std::max(sz.f8 ? al(l.combine * ob) : 0, al((f8x ? vr : r) * kHidden * 4));
     const uint64_t u_moe = std::max({l.u_out32 + u_out, al(q * kHidden * 4), al(q * kSharedInter * 2)});
     l.u_bytes = std::max({u_mamba, u_attn, u_moe});
     l.u = take(l.u_bytes);
@@ -233,13 +296,14 @@ Layout layout(const PrefillRunner::Sizes& sz, int max_ctx) {
     if (sz.f8) {
         constexpr int kWide = std::max({kMInner, kQDim, kSharedInter});
         l.q8 = take(m * kHidden);
-        l.sx8 = take(m * x_scales(kHidden));
+        l.sx8 = take(m * f.x_scales(kHidden));
         l.q8s = take(q * kWide);
-        l.sxs = take(q * x_scales(kWide));
+        l.sxs = take(q * f.x_scales(kWide));
         l.q8r = take(r * kInter);
-        l.sxr = take(r * x_scales(kInter));
+        l.sxr = take(r * f.x_scales(kInter));
         l.sy = take(kN4 ? m * kHidden : 0);
-        l.sys = take(kN4 ? m * x_scales(kHidden) : 0);
+        l.sys = take(kN4 ? m * f.x_scales(kHidden) : 0);
+        l.tops = take(sz.i8 ? kTopsDense + kTopsExperts : 0);
     }
     l.total = at;
     return l;
@@ -275,8 +339,10 @@ constexpr uint64_t kConvBytes = static_cast<uint64_t>(kMambaLayers) * kMConv * 3
 constexpr uint64_t kSsmBytes = static_cast<uint64_t>(kMambaLayers) * kMHeads * kMHeadDim * kMState * 4;
 constexpr int kWideKeep = kMConv + kMHeads;   // what conv and scan read of an in_proj output
 
-struct PrefillRunner::Impl {
+struct PrefillRunner::Impl : XForm {
     PrefillCtx c;
+    std::vector<LayerW> own_layers;    // Sizes::i8: c.layers with R8::top
+    const uint8_t* top_exp = nullptr;  // Sizes::i8: [MoE layer * 128 + expert][up's outputs, down's]
     Sizes sz;
     Stats st;
     cudaStream_t cs = nullptr;   // copies of streamed experts
@@ -313,7 +379,9 @@ struct PrefillRunner::Impl {
     uint8_t *sx8 = nullptr, *sxs = nullptr, *sxr = nullptr;   // ... and its scales, x_scales(k) bytes a row
     bool f8on() const { return q8 && !small && !wide; }
     // Parts of the FP8 form computed exactly instead (exact_parts()): 1 Mamba, 2 attention, 4 the shared expert, 8 the
-    // routed experts. 4 and 8 read xh, which holds one sub-chunk: only for chunks that fit in one.
+    // routed experts; 32 the time steps in Mamba's input product; 64 Mamba's output product, 128 attention's
+    // (Sizes::kExactOutputs); 16: the exact products' sums in f32. 4 and 8 read xh, which
+    // holds one sub-chunk unless Sizes::exact names them: else only for chunks that fit in one.
     int exact = 0;
     bool half_out = std::getenv("CASCADE3_NO_HALF_OUT") == nullptr;   // moe(): ex16
     bool dense_exact = false;    // dense(): this layer's part is one of them
@@ -323,10 +391,10 @@ struct PrefillRunner::Impl {
     uint8_t* wide_state = nullptr;   // the Mamba states before it
     float* wide_keep = nullptr;      // [Mamba layer][wide_cap][kWideKeep]: xBC and dt of each in_proj output
     uint64_t u_bytes = 0;
-    GemmAcc sums() const { return wide ? GemmAcc::f32 : acc; }
+    GemmAcc sums() const { return wide || (exact & 16) ? GemmAcc::f32 : acc; }
     int moe_terms() const { return kN4 && sz.moe4 ? 1 : 2; }   // the terms of X in the MoE layers' products
     // a sub-chunk's normalised rows: in the FP8 form xh holds one sub-chunk (a verify step fits in one)
-    __half* xrow(int r0) const { return sz.f8 ? xh : xh + static_cast<size_t>(r0) * kHidden; }
+    __half* xrow(int r0) const { return sub_xh(sz) ? xh : xh + static_cast<size_t>(r0) * kHidden; }
     // a dense product, in the FP8 form when it is on for this chunk (X through the sub-chunk scratch q8s)
     // CASCADE3_NO_NORMQ8=1: the norms write fp16 rows and gemm_quant_x8 reads them (to compare)
     bool normq8 = kN4 || std::getenv("CASCADE3_NO_NORMQ8") == nullptr;
@@ -436,6 +504,50 @@ struct PrefillRunner::Impl {
         T* p = reinterpret_cast<T*>(parena + pused);
         pused += bytes;
         return p;
+    }
+
+    // The largest scale of every row of weights (gemm_i8.h): the dense matrices' and the GPU's own experts' found there,
+    // those of the experts in system RAM by the host (an eighth of an expert's bytes are read).
+    Result<void> fill_tops([[maybe_unused]] uint8_t* at) {
+#ifndef CASCADE3_N1X
+        cudaStream_t s = c.stream;
+        own_layers.assign(c.layers, c.layers + kLayers);
+        uint8_t* p = at;
+        for (LayerW& L : own_layers)
+            for (R8* w : {&L.in_proj, &L.out_proj, &L.qkv, &L.o_proj, &L.sh_up, &L.sh_down}) {
+                if (!w->nib) continue;
+                if (p + w->n > at + kTopsDense) return fail("prefill: no room for the dense weights' scales");
+                row_tops_gpu(w->scl, w->n, w->k, p, s);
+                w->top = p;
+                p += w->n;
+            }
+        c.layers = own_layers.data();
+        uint8_t* const e = at + kTopsDense;
+        top_exp = e;
+        std::vector<uint8_t> host(kTopsExperts);
+        std::vector<std::thread> pool;
+        const int threads = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 16u));
+        for (int t = 0; t < threads; ++t)
+            pool.emplace_back([&, t] {
+                for (int li = t; li < kMoeLayers * kExperts; li += threads) {
+                    if (c.slot[li] >= 0) continue;
+                    const uint8_t* b = c.cold[li];
+                    uint8_t* h = host.data() + static_cast<size_t>(li) * kTopsExpert;
+                    row_tops(b + r8_nib_bytes(kInter, kHidden), kInter, kHidden, h);
+                    row_tops(b + kExpertUpBytes + r8_nib_bytes(kHidden, kInter), kHidden, kInter, h + kInter);
+                }
+            });
+        for (auto& t : pool) t.join();
+        CK(cudaMemcpyAsync(e, host.data(), host.size(), cudaMemcpyHostToDevice, s));
+        for (int li = 0; li < kMoeLayers * kExperts; ++li) {
+            if (c.slot[li] < 0) continue;
+            row_tops_gpu(c.hot_up[c.slot[li]].scl, kInter, kHidden, e + static_cast<size_t>(li) * kTopsExpert, s);
+            row_tops_gpu(c.hot_down[c.slot[li]].scl, kHidden, kInter, e + static_cast<size_t>(li) * kTopsExpert + kInter, s);
+        }
+        CK(cudaStreamSynchronize(s));
+        CK(cudaGetLastError());
+#endif
+        return {};
     }
 
     void pump() {
@@ -622,7 +734,7 @@ struct PrefillRunner::Impl {
         // the norm and the router per sub-chunk (xh keeps every row's normalised input for the experts; in the FP8
         // form a sub-chunk's rows, quantised at once for the experts and the cores)
         const bool cores = cpu_on && !small;
-        constexpr size_t kSxH = x_scales(kHidden);
+        const size_t kSxH = x_scales(kHidden);
         // The FP8 form without the cores: the norm and the router over the whole chunk at once (no xn, no fp16 rows;
         // a 1024-row sub-chunk gives the router 16 blocks for 36 SMs)
         const bool whole = f8on() && normq8 && norm_w && !cores && !(exact & 12);
@@ -636,8 +748,8 @@ struct PrefillRunner::Impl {
             __half* hr = xrow(r0);
             const bool nq = f8on() && normq8;   // the norm writes the experts' e4m3 rows (hr only for the cores)
             if (nq)
-                rmsnorm_rows_q8(x + static_cast<size_t>(r0) * kHidden, L.norm, r, xn, cores || (exact & 12) ? hr : nullptr,
-                                q8 + static_cast<size_t>(r0) * kHidden, reinterpret_cast<float*>(sx8 + static_cast<size_t>(r0) * kSxH), s);
+                x_norm_values(x + static_cast<size_t>(r0) * kHidden, L.norm, r, xn, cores || (exact & 12) || sz.i8 ? hr : nullptr,
+                              q8 + static_cast<size_t>(r0) * kHidden, sx8 + static_cast<size_t>(r0) * kSxH, s);
             else
                 rmsnorm_rows(x + static_cast<size_t>(r0) * kHidden, L.norm, r, xn, hr, s);
             router_rows(L.router, xn, r, logits + static_cast<size_t>(r0) * kExperts, s);
@@ -681,7 +793,7 @@ struct PrefillRunner::Impl {
                                   moe_terms());
                 else
                     x_product(L.sh_down, shq, shs, r, x + static_cast<size_t>(r0) * kHidden, kHidden, GemmEpi::add_f32, s,
-                              moe_terms());
+                              moe_terms(), true);
             }
         } else {
             for (int r0 = 0; r0 < m; r0 += q) {
@@ -733,13 +845,13 @@ struct PrefillRunner::Impl {
         // the FP8 form's u has a verify step's few fp16 rows before out32: a wide one's need more
         const bool ex8 = f8on() && !(exact & 8);
         // The exact form's outputs in fp16 where it runs alone: two batches' in the room of one in fp32, added to x together.
-        const bool ex16 = !sz.f8 && !small && !wide && half_out;
+        const bool ex16 = !ex8 && (!sz.f8 || (sz.exact & 8)) && !small && !wide && half_out;
         const int cap16 = 2 * sz.max_batch_rows;
-        float* const o32 = wide || (f8on() && !ex8)
+        float* const o32 = !(sz.exact & 8) && (wide || (f8on() && !ex8))
                                ? reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(rh16) +
                                                           al(static_cast<uint64_t>(std::min(m * kTopK, sz.max_batch_rows)) * kInter * 2))
                                : out32;
-        uint8_t* const outs = outq + static_cast<size_t>(pend_cap) * kOutRow;
+        uint8_t* const outs = outq + static_cast<size_t>(pend_cap) * out_row();
         int pend0 = 0, pend = 0;
         auto flush = [&](bool end = false) {
             if (end && fuse) {
@@ -784,8 +896,9 @@ struct PrefillRunner::Impl {
                         up = c.hot_up[c.slot[li]];
                         down = c.hot_down[c.slot[li]];
                     }
-                    gu[ng] = {up.nib, up.scl, up.gscale, rows, take};
-                    gd[ng] = {down.nib, down.scl, down.gscale, rows, take};
+                    const uint8_t* const top = top_exp ? top_exp + static_cast<size_t>(li) * kTopsExpert : nullptr;
+                    gu[ng] = {up.nib, up.scl, up.gscale, rows, take, top};
+                    gd[ng] = {down.nib, down.scl, down.gscale, rows, take, top ? top + kInter : nullptr};
                     ++ng;
                 }
                 rows += take;
@@ -814,8 +927,8 @@ struct PrefillRunner::Impl {
                     x_grouped_q(groups, kInter, kHidden, tiles, nt, q8, sx8, gather + c0, c1 - c0, q8r, sxr, s, moe_terms());
                     mark(ph_up);
                     const size_t at = static_cast<size_t>(c0 - pend0);
-                    x_grouped_out(groups + kExperts, kHidden, kInter, tiles, nt, q8r, sxr, outq + at * kOutRow,
-                                  outs + at * kOutScales, s, moe_terms());
+                    x_grouped_out(groups + kExperts, kHidden, kInter, tiles, nt, q8r, sxr, outq + at * out_row(),
+                                  outs + at * out_scales(), s, moe_terms());
                     mark(ph_down);
                     pend = c1 - pend0;
                 } else {
@@ -913,7 +1026,7 @@ struct PrefillRunner::Impl {
                 const uint8_t* const xs = have ? sx8 + static_cast<size_t>(r0) * x_scales(kHidden) : sxs;
                 if (have)
                     ;
-                else if (nq && norm_w)
+                else if (nq && (norm_w || sz.i8))
                     x_norm(xr, L.norm, r, q8s, sxs, s);
                 else if (nq)
                     rmsnorm_rows_q8(xr, L.norm, r, nullptr, nullptr, q8s, reinterpret_cast<float*>(sxs), s);
@@ -935,9 +1048,14 @@ struct PrefillRunner::Impl {
                         zw.n = kMInner + kMConv;
                         dw.nib += r8_nib_bytes(zw.n, zw.k);
                         dw.scl += r8_scl_bytes(zw.n, zw.k);
+                        if (dw.top) dw.top += zw.n;
                         dw.n = kMHeads;
                         static_assert((kMInner + kMConv) % 128 == 0);   // the split falls between blocks
-                        if (dtsplit) {   // one product: dt's 64 outputs are a block of their own, written in fp32
+                        if (exact & 32) {
+                            x_product(zw, xi, xs, r, zh, kMInProj, GemmEpi::store_f16, s);
+                            rmsnorm_rows(xr, L.norm, r, nullptr, hr, s);
+                            gemm_r8(dw, hr, kHidden, r, dt32, kMHeads, GemmEpi::store_f32, s, sums());
+                        } else if (dtsplit) {   // one product: dt's 64 outputs are a block of their own, written in fp32
                             x_split(L.in_proj, xi, xs, r, zh, kMInProj, zw.n, dt32, kMHeads, s);
                         } else {
                             x_product(zw, xi, xs, r, zh, kMInProj, GemmEpi::store_f16, s);
@@ -948,6 +1066,13 @@ struct PrefillRunner::Impl {
                             __half* xh16 = reinterpret_cast<__half*>(xbc);
                             x_conv_scan(L.mw, zh, dt32, r, conv, xh16, ssm, s);
                             mark(ph_scan);
+                            if (exact & 64) {
+                                gated_norm_rows(L.mw, zh, xh16, r, y16, s);
+                                mark(ph_gn);
+                                gemm_r8(L.out_proj, y16, kMInner, r, xr, kHidden, GemmEpi::add_f32, s, sums());
+                                mark(ph_out);
+                                continue;
+                            }
                             x_gated(L.mw, zh, xh16, r, q8s, sxs, s);
                             mark(ph_gn);
                             x_product(L.out_proj, q8s, sxs, r, xr, kHidden, GemmEpi::add_f32, s);
@@ -959,7 +1084,7 @@ struct PrefillRunner::Impl {
                         if (ssd) mamba_ssd_rows(L.mw, dt32, kMHeads, xbc, r, ssm, s);
                         else mamba_scan_rows_dt(L.mw, dt32, kMHeads, xbc, r, ssm, s);
                         mark(ph_scan);
-                        gated_norm_rows_q8(L.mw, zh, xbc, r, q8s, reinterpret_cast<float*>(sxs), s);
+                        x_gated(L.mw, zh, xbc, r, q8s, sxs, s);
                         mark(ph_gn);
                         x_product(L.out_proj, q8s, sxs, r, xr, kHidden, GemmEpi::add_f32, s);
                         mark(ph_out);
@@ -978,7 +1103,7 @@ struct PrefillRunner::Impl {
                     mamba_scan_rows(L.mw, z, xbc, r, ssm, s);
                     mark(ph_scan);
                     if (nq)
-                        gated_norm_rows_q8(L.mw, z, xbc, r, q8s, reinterpret_cast<float*>(sxs), s);
+                        x_gated(L.mw, z, xbc, r, q8s, sxs, s);
                     else
                         gated_norm_rows(L.mw, z, xbc, r, y16, s);
                     mark(ph_gn);
@@ -992,8 +1117,8 @@ struct PrefillRunner::Impl {
                     __half* kc = tk;   // kv8: the decoded copy the flash kernel reads (tk null with k8)
                     __half* vc = tv;
                     const bool k8 = k8_codes(sz);
-                    const bool a4 = kN4 && sz.attn4 && sz.kv8 && nq;   // verify steps read the FP16 form
-                    uint8_t* const v4 = reinterpret_cast<uint8_t*>(tk);   // in the decoded K's place
+                    const bool a4 = sz.attn4 && nq && (kN4 ? sz.kv8 : k8 && sz.i8);   // verify steps read the FP16 form
+                    uint8_t* const v4 = reinterpret_cast<uint8_t*>(kN4 ? tk : tv);   // in the place of a decoded one
                     if (a4) {
                         if (r0 == 0 && p0) x_attn_v(c.v8 + lo * kKVDim, c.vs + lo * 4, c.max_ctx, 0, p0, v4, s);
                     } else if (sz.kv8) {
@@ -1023,7 +1148,8 @@ struct PrefillRunner::Impl {
                     else
                         attn_prefill(qkv16, kQKV, kc, vc, p0 + r0, r, att16, kQDim, scratch, s);
                     mark(ph_attn);
-                    dense(L.o_proj, att16, kQDim, r, xr, kHidden, GemmEpi::add_f32, s);
+                    if (exact & 128) gemm_r8(L.o_proj, att16, kQDim, r, xr, kHidden, GemmEpi::add_f32, s, sums());
+                    else dense(L.o_proj, att16, kQDim, r, xr, kHidden, GemmEpi::add_f32, s);
                     mark(ph_o);
                 }
             }
@@ -1072,6 +1198,8 @@ Result<std::unique_ptr<PrefillRunner>> PrefillRunner::create(const PrefillCtx& c
     Impl& m = *r->impl_;
     m.c = ctx;
     m.sz = sz;
+    m.exact = sz.exact;
+    static_cast<XForm&>(m) = form(sz);
     if (sz.kv8 != (ctx.k8 != nullptr)) return fail("prefill: Sizes::kv8 and the cache's form differ");
     m.acc = sz.f16_sums ? GemmAcc::f16 : GemmAcc::f32;
     m.x = reinterpret_cast<float*>(gpu + l.x);
@@ -1095,7 +1223,7 @@ Result<std::unique_ptr<PrefillRunner>> PrefillRunner::create(const PrefillCtx& c
     m.out32 = reinterpret_cast<float*>(u + l.u_out32);
     m.combine = l.combine;
     if (sz.f8) {
-        constexpr uint64_t kShRow = kSharedInter + x_scales(kSharedInter);
+        const uint64_t kShRow = kSharedInter + m.x_scales(kSharedInter);
         static_assert(kSharedInter % 128 == 0);
         const uint64_t fit = (l.u_bytes - 512) / kShRow / 128 * 128;
         m.sh_rows = static_cast<int>(std::clamp<uint64_t>(fit, static_cast<uint64_t>(sz.sub_rows),
@@ -1125,6 +1253,7 @@ Result<std::unique_ptr<PrefillRunner>> PrefillRunner::create(const PrefillCtx& c
         m.sxr = gpu + l.sxr;
         m.sy = gpu + l.sy;
         m.sys = gpu + l.sys;
+        if (sz.i8) FP4_TRY(m.fill_tops(gpu + l.tops));
     }
     m.u_bytes = l.u_bytes;
     if constexpr (kCopyRows > kVerifyRows) {
@@ -1132,7 +1261,7 @@ Result<std::unique_ptr<PrefillRunner>> PrefillRunner::create(const PrefillCtx& c
         // where the FP8 form's X lies (without that form, behind its rows of xh).
         const uint64_t keep = al(static_cast<uint64_t>(kCopyRows) * kHidden * 4), row = static_cast<uint64_t>(kMambaLayers) * kWideKeep * 4, rows16 = al(static_cast<uint64_t>(kCopyRows) * kHidden * 2);
         const uint64_t moe = al(static_cast<uint64_t>(kCopyRows) * kTopK * kInter * 2) + static_cast<uint64_t>(kCopyRows) * kTopK * kHidden * 4;
-        const uint64_t state = sz.f8 ? l.q8 : l.xh + rows16, state_end = sz.f8 ? l.total : l.logits;
+        const uint64_t state = sz.f8 ? l.q8 : l.xh + rows16, state_end = sz.i8 ? l.tops : sz.f8 ? l.total : l.logits;
         if (kCopyRows <= sz.sub_rows && kCopyRows * kTopK <= sz.max_batch_rows && moe <= l.u_bytes &&
             keep + 2 * kVerifyRows * row <= l.xh - l.x &&   // (a short context has short chunks: fewer rows then)
             state + kConvBytes + kSsmBytes <= state_end) {
@@ -1249,7 +1378,7 @@ std::vector<std::pair<uint64_t, uint64_t>> PrefillRunner::idle_ranges(const Size
     add(l.x, l.u + l.u_xbc);
     add(xbc_end, l.staging);
     add(l.staging + al(kConvBytes + kSsmBytes), l.zx_keep);   // past the state copy: the slots and attention's scratch
-    if (sz.f8) add(l.q8, l.total);
+    if (sz.f8) add(l.q8, sz.i8 ? l.tops : l.total);
     return r;
 }
 

@@ -17,6 +17,7 @@
 #include "nh/gemm/gemm.h"
 #include "nh/gemm/gemm_n4.h"
 #include "nh/gemm/n4.cuh"
+#include "nh/nh.h"
 
 #define CK(x)                                                                                              \
     do {                                                                                                   \
@@ -96,12 +97,83 @@ double rms_diff(const float* a, const float* b, size_t n) {
     return std::sqrt(e / r);
 }
 
+// The routed experts' two products on a batch of a prompt chunk as they run there: `batch` pairs of `chunk` tokens and
+// 128 experts. Even or uneven experts, their rows scattered over the chunk's X (as tokens choose them) or in a row.
+void experts(int rounds) {
+    constexpr int kE = 128, kChunk = 16384, kBatch = 49152, kUp = kInter, kHid = kHidden;
+    std::vector<R8> up, down;
+    for (int e = 0; e < kE; ++e) up.push_back(random_r8(kUp, kHid, 100 + e)), down.push_back(random_r8(kHid, kUp, 300 + e));
+    __half* x;
+    uint8_t *q, *qs, *h, *hs, *o, *os;
+    int *gather, *dtiles;
+    GemmGroup* dg;
+    float* dummy;
+    CK(cudaMalloc(&x, static_cast<size_t>(kChunk) * kHid * 2));
+    CK(cudaMalloc(&q, static_cast<size_t>(kChunk) * kHid));
+    CK(cudaMalloc(&qs, static_cast<size_t>(kChunk) * n4_scales(kHid)));
+    CK(cudaMalloc(&h, static_cast<size_t>(kBatch) * kUp));
+    CK(cudaMalloc(&hs, static_cast<size_t>(kBatch) * n4_scales(kUp)));
+    CK(cudaMalloc(&o, static_cast<size_t>(kBatch) * kHid));
+    CK(cudaMalloc(&os, static_cast<size_t>(kBatch) * n4_scales(kHid)));
+    CK(cudaMalloc(&gather, kBatch * 4));
+    CK(cudaMalloc(&dtiles, 1 << 20));
+    CK(cudaMalloc(&dg, 2 * kE * sizeof(GemmGroup)));
+    CK(cudaMalloc(&dummy, 4096));
+    fill_half<<<1024, 256>>>(x, static_cast<size_t>(kChunk) * kHid, 7);
+    n4_quant_rows(x, kHid, kChunk, kHid, q, qs, nullptr);
+    struct Case { const char* what; int experts; bool uneven, scattered; };
+    for (const Case c : {Case{"one matrix, rows in a row", 1, false, false}, Case{"one matrix, scattered", 1, false, true},
+                         Case{"128 even, rows in a row", kE, false, false}, Case{"128 even, scattered", kE, false, true},
+                         Case{"128 uneven, scattered", kE, true, true}}) {
+        std::vector<int> n(c.experts, kBatch / c.experts);
+        if (c.uneven) {   // expert e gets a share of 1 / (e + 6)
+            double sum = 0;
+            int left = kBatch;
+            for (int e = 0; e < c.experts; ++e) sum += 1.0 / (e + 6);
+            for (int e = 0; e < c.experts; ++e) n[e] = static_cast<int>(kBatch / sum / (e + 6)), left -= n[e];
+            n[0] += left;
+        }
+        std::vector<int> g(kBatch), tiles;
+        std::vector<GemmGroup> gr(2 * kE);
+        uint32_t z = 5;
+        for (int e = 0, r = 0; e < c.experts; ++e) {
+            gr[e] = {up[e].nib, up[e].scl, up[e].gscale, r, n[e], nullptr};
+            gr[kE + e] = {down[e].nib, down[e].scl, down[e].gscale, r, n[e], nullptr};
+            for (int i = 0; i < n[e]; ++i) {   // ascending, as assign_rows leaves them
+                z = z * 1664525u + 1013904223u;
+                g[r + i] = c.scattered ? static_cast<int>((static_cast<uint64_t>(i) * kChunk + (z >> 18)) / n[e]) % kChunk : (r + i) % kChunk;
+            }
+            r += n[e];
+        }
+        const int nt = gemm_grouped_tiles(gr.data(), c.experts, tiles, kGemmTileRowsF8);
+        CK(cudaMemcpy(gather, g.data(), kBatch * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dtiles, tiles.data(), tiles.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dg, gr.data(), gr.size() * sizeof(GemmGroup), cudaMemcpyHostToDevice));
+        auto a = [&] { gemm_r8_grouped_n4_q(dg, kUp, kHid, dtiles, nt, q, qs, gather, kBatch, h, hs, nullptr); };
+        auto b = [&] { gemm_r8_grouped_n4_out(dg + kE, kHid, kUp, dtiles, nt, h, hs, nullptr, o, os, nullptr); };
+        once_ms(a, 8), once_ms(b, 8);
+        std::vector<double> ma, mb, pk;
+        for (int r = 0; r < rounds; ++r) {
+            ma.push_back(once_ms(a, 12)), mb.push_back(once_ms(b, 12));
+            const double tp = once_ms([&] { peak_kernel<<<96, 256>>>(1500, 0, dummy); }, 1);
+            pk.push_back(2.0 * 96 * 8 * 1500 * 8 * (16 * 8 * 64) / (tp * 1e-3) / 1e12 / 2);
+        }
+        CK(cudaGetLastError());
+        for (auto* v : {&ma, &mb, &pk}) std::sort(v->begin(), v->end());
+        const double fl = 2.0 * kBatch * kUp * kHid / 1e9, peak = pk[pk.size() / 2];
+        const double ta = ma[ma.size() / 2], tb = mb[mb.size() / 2];
+        std::printf("experts, %-26s %4d tiles: up %6.3f ms (%4.1f %% of peak), down %6.3f ms (%4.1f %%)\n", c.what, nt, ta,
+                    100 * fl / ta / peak, tb, 100 * fl / tb / peak);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const int rows = argc > 1 ? std::atoi(argv[1]) : 4096;
     const int rounds = argc > 2 ? std::atoi(argv[2]) : 7;
     const char* const only = argc > 3 ? argv[3] : "";
+    if (!std::strcmp(only, "experts")) return experts(rounds), 0;
     const int kMaxK = 4096;
     __half* x;
     uint8_t *q8, *q, *qs;

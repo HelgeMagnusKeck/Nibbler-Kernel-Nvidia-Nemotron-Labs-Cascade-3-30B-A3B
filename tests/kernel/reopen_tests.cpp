@@ -114,7 +114,8 @@ const char* kChat = R"({"messages":[{"role":"user","content":"Write a C++ functi
                     R"("reasoning_effort":"off"})";
 const char* kJson = R"({"messages":[{"role":"user","content":"Give me a random number between 1 and 9 as JSON."}],)"
                     R"("reasoning_effort":"off"})";
-const char* kCalls = R"({"messages":[{"role":"user","content":"Read a.txt and b.txt, both at once, with two calls."}],)"
+// Files that a repository has: asked for a.txt and b.txt the model is close to answering without a call.
+const char* kCalls = R"({"messages":[{"role":"user","content":"Read README.md and docs/plan.md, both at once, with two calls."}],)"
                      R"("reasoning_effort":"off","tools":[{"type":"function","function":{"name":"read_file","parameters":)"
                      R"({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]})";
 

@@ -13,7 +13,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/readme/stats-rtx4070.svg" alt="Nibbler kernel for Nemotron Cascade-3: RTX 4070 8 GB laptop GPU, up to 115 W; i7-13800H 6 fast and 8 small cores; 64 GB DDR5-5200 system memory; 850 experts about, of 2,944, on the GPU. Speeds: 506 tok/s rewriting a file (563 after a prompt of 40K); 524 tok/s editing a file (one method added to a header); 98 tok/s writing new code, one request (3.9x Magnitude, about 2x llama.cpp); 103 tok/s thinking, then code (prose: 101); 4,597 tok/s prefill of an 8K prompt (3,785 at 60K); 5.0 s for a whole rewrite (a header file read and written)" width="100%">
+  <img src="docs/readme/stats-rtx4070.svg" alt="Nibbler kernel for Nemotron Cascade-3: RTX 4070 8 GB laptop GPU, up to 115 W; i7-13800H 6 fast and 8 small cores; 64 GB DDR5-5200 system memory; 850 experts about, of 2,944, on the GPU. Speeds: 479 tok/s rewriting a file (470 after a prompt of 40K); 515 tok/s editing a file (one method added to a header); 105 tok/s writing new code, one request (4.1x Magnitude, about 2x llama.cpp); 104 tok/s thinking, then code (prose: 101); 6,580 tok/s prefill of an 8K prompt (6,614 at 60K); 5.1 s for a whole rewrite (a header file read and written)" width="100%">
 </p>
 
 <div align="center">
@@ -80,17 +80,17 @@ roughly:
 
 ```
 Reading a prompt     (█ = 100 tok/s)
-  8K tokens   ██████████████████████████████████████████████ 4,597
-  60K tokens  ██████████████████████████████████████ 3,785
+  8K tokens   ██████████████████████████████████████████████████████████████████ 6,580
+  60K tokens  ██████████████████████████████████████████████████████████████████ 6,614
 
 Writing new code     (█ = 2 tok/s)
   Magnitude  █████████████ 25.3
   llama.cpp  ███████████████████▒▒▒▒▒▒▒ 38-52   over its writing tests
-  Nibbler    █████████████████████████████████████████████████ 98
+  Nibbler    ████████████████████████████████████████████████████ 105
 
 Rewriting a file     (█ = 10 tok/s)
   Magnitude  ███ 32.1   a shorter file
-  Nibbler    ███████████████████████████████████████████████████ 506
+  Nibbler    ████████████████████████████████████████████████ 479
 ```
 
 Files are rewritten so fast because most of the reply is copied from the prompt. [BENCHMARKS.md](BENCHMARKS.md) has every

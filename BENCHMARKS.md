@@ -38,13 +38,14 @@ the server's own timings. The [RTX 4070 laptop](#on-an-rtx-4070-laptop) had test
 
 ## What was measured
 
-All figures come from this kernel's code in a server program of its own. They have not been repeated in the Nibbler server
-yet.
+The figures of the RTX Spark come from this kernel's code in a server program of its own. They have not been repeated in
+the Nibbler server yet. Those of the laptop were measured in the Nibbler server, with a change that comes after its version
+1.0.0: with 1.0.0 the laptop's GPU goes to sleep after a request, and the next prompt is answered about 0.2 s later.
 
 - **The settings:** `slots` 8 and `prompt-4bit`, which changes replies, on the RTX Spark; the standard options on the
   laptop. The drafter was off.
 - **Noise:** on the RTX Spark two runs differ by about 5 %, single edits and reads by up to 10 %; on the laptop runs of
-  writing by 3 to 4 %. Reading gets 7 to 15 % slower as a computer warms up.
+  writing by 1 to 5 %, one rewrite by a third. Reading gets 7 to 15 % slower as a computer warms up.
 
 ## Writing code
 
@@ -131,30 +132,34 @@ Requests sent at the same moment, all tokens together     (█ = 5 tok/s)
 ## On an RTX 4070 laptop
 
 Here the GPU, the processor's cores and PCIe share the work. The tests are other ones than above, so compare the two
-machines only roughly: temperature 0, prompts made of source code, one request at a time.
+machines only roughly: temperature 0, prompts made of source code, one request at a time. Means of three runs in the
+Nibbler server on 30 December 2026, each with a server started for it.
 
 ```
 RTX 4070 laptop, writing     (█ = 10 tok/s)
-  New code           ██████████ 98
-  Rewrite a file     ███████████████████████████████████████████████████ 506
-  Edit a file        ████████████████████████████████████████████████████ 524
+  New code           ██████████ 105
+  Rewrite a file     ████████████████████████████████████████████████ 479
+  Edit a file        ████████████████████████████████████████████████████ 515
   Prose              ██████████ 101
-  Think, then code   ██████████ 103
-  Rewrite after 40K  ████████████████████████████████████████████████████████ 563
+  Think, then code   ██████████ 104
+  Rewrite after 40K  ███████████████████████████████████████████████ 470
 ```
 
 ```
-RTX 4070 laptop, prefill: reading a prompt of source code     (█ = 80 tok/s)
-  2K tokens   █████████████████████████████ 2,310
-  4K tokens   █████████████████████████████████████████████ 3,625
-  8K tokens   █████████████████████████████████████████████████████████ 4,597
-  16K tokens  ███████████████████████████████████████████████████████ 4,416
-  32K tokens  ██████████████████████████████████████████████████████ 4,297
-  60K tokens  ███████████████████████████████████████████████ 3,785
+RTX 4070 laptop, prefill: reading a prompt of source code     (█ = 100 tok/s)
+  2K tokens   ██████████████████████████ 2,554
+  4K tokens   ██████████████████████████████████████████ 4,228
+  8K tokens   ██████████████████████████████████████████████████████████████████ 6,580
+  16K tokens  ███████████████████████████████████████████████████████████████ 6,331
+  32K tokens  ███████████████████████████████████████████████████████████████████ 6,691
+  60K tokens  ██████████████████████████████████████████████████████████████████ 6,614
 ```
 
-- **A whole rewrite** of a header file with 2,959 tokens took 5.0 s from the request to the end of the reply.
-- **First token:** 0.13 s with a short prompt, 1.7 s after a prompt of 8K tokens.
+- **A whole rewrite** of a header file with 2,959 tokens took 5.1 s from the request to the end of the reply.
+- **First token:** 0.14 s with a short prompt, 1.3 s after a prompt of 8K tokens.
+- **The rewrite after 40K** varies the most: 534, 532 and 345 in the three runs.
+- **16K is slower than 8K and 32K** because the kernel reads 16,384 tokens in one pass. This prompt has 20 more, and a
+  second pass brings the experts over PCIe again.
 - **A short prompt is read more slowly** because nearly every expert must come over PCIe once, however few tokens there
   are.
 
@@ -168,21 +173,21 @@ measured with this model on the N1X.
 RTX 4070 laptop, writing new code     (█ = 2 tok/s)
   Magnitude             █████████████ 25.3
   llama.cpp             ███████████████████▒▒▒▒▒▒▒ 38-52   over its writing tests
-  Nibbler, this kernel  █████████████████████████████████████████████████ 98
+  Nibbler, this kernel  ████████████████████████████████████████████████████ 105
 ```
 
 ```
 RTX 4070 laptop, rewriting a file     (█ = 10 tok/s)
   Magnitude             ███ 32.1
-  Nibbler, this kernel  ███████████████████████████████████████████████████ 506
+  Nibbler, this kernel  ████████████████████████████████████████████████ 479
 ```
 
-- **New code:** 3.9 times as fast as Magnitude and about twice as fast as llama.cpp.
+- **New code:** 4.1 times as fast as Magnitude and about twice as fast as llama.cpp.
 - **Magnitude's rewrite** was a shorter file, so compare it only roughly.
 
 ## In short
 
 - **RTX Spark N1X:** new code at 138-151, a file rewritten at up to 841, 243 on average over the 15 tests; prose 147; prompts
   read at 14,900 to 19,800 up to 64K; 292 tokens a second with 8 requests at once.
-- **RTX 4070 laptop:** new code at 98, a file rewritten at 506, prompts of 4K tokens and more read at 3,600 to 4,600, with
+- **RTX 4070 laptop:** new code at 105, a file rewritten at 479, prompts of 8K tokens and more read at 6,300 to 6,700, with
   a model that is more than twice as large as the GPU's memory.

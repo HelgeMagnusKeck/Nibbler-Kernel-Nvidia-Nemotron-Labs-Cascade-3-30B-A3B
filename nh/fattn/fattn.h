@@ -49,20 +49,19 @@ void attn_prefill_pv16(const __half* qkv, int ldq, const __half* kc, const __hal
 void attn_prefill_k8(const __half* qkv, int ldq, const uint8_t* k8, const uint16_t* ks, const __half* vc, int p0, int n,
                      __half* out, int ldo, void* scratch, cudaStream_t s);
 
-#ifdef CASCADE3_N1X
 // attn_prefill_k8 with half the tensor work: each query vector's 64-dim group as one int8 part (error <= max |q| / 254)
 // and P V in e4m3 (P against the largest score of its 64 keys, V from v4_decode_rows). On real activations (six
 // layers, an 8K prompt) the outputs' RMS error against exact FP16 K and V is 1.9 / 7.2 / 5.4 / 5.0 / 4.1 / 3.1 %, of
-// which the kv8 cache itself is 0.8 / 7.0 / 5.2 / 3.5 / 3.7 / 2.5. Same scratch.
+// which the kv8 cache itself is 0.8 / 7.0 / 5.2 / 3.5 / 3.7 / 2.5. Same scratch. drift: no barrier of the whole block for every
+// 64 keys; false is the form with one, to compare, and gives the same bits.
 void attn_prefill_e4(const __half* qkv, int ldq, const uint8_t* k8, const uint16_t* ks, const uint8_t* v4, const float* v4s,
-                     int p0, int n, __half* out, int ldo, void* scratch, cudaStream_t s);
+                     int p0, int n, __half* out, int ldo, void* scratch, cudaStream_t s, bool drift = true);
 // The V attn_prefill_e4 reads, from the kv8 codes of positions p0 .. p1 - 1: e4m3 in tiles of 64 positions (the tile
 // p0 lies in is written whole, from its first position on; places past p1 are zeros), a scale's log2 per tile and head.
 // v4: v4_bytes(max_ctx), v4s: v4_scales(max_ctx) floats.
 void v4_decode_rows(const uint8_t* v8, const uint16_t* vs, int p0, int p1, uint8_t* v4, float* v4s, cudaStream_t s);
 constexpr size_t v4_bytes(int max_ctx) { return (static_cast<size_t>(max_ctx) + 63) / 64 * (64 * 256); }
 constexpr size_t v4_scales(int max_ctx) { return (static_cast<size_t>(max_ctx) + 63) / 64 * 2; }
-#endif
 
 // Scratch attn_prefill needs (bytes) for chunks of up to max_n rows in a context of up to max_ctx positions.
 size_t attn_prefill_scratch(int max_n, int max_ctx);
