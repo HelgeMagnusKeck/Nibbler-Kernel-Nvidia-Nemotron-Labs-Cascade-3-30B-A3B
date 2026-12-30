@@ -40,6 +40,7 @@ struct GemmGroup {
     float gscale;
     int row0;
     int rows;
+    const uint8_t* top = nullptr;   // laptop: the largest scale of each row, for the form in whole numbers (gemm_i8.h)
 };
 // Tile height of the grouped product: a tile is at most this many compact rows of one group (the FP8 form's: F8).
 inline constexpr int kGemmTileRows = 64, kGemmTileRowsF8 = 128;

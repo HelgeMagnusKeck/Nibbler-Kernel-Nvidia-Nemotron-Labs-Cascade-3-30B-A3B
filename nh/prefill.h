@@ -9,6 +9,9 @@
 
 #include <cstdint>
 
+#ifndef CASCADE3_N1X
+#include "nh/gemm/gemm_i8.h"
+#endif
 #include "nh/kernels.h"
 #include "nh/nh.h"
 
@@ -58,10 +61,18 @@ void mamba_ssd_rows(const MambaW& w, const float* dt, int ldt, float* xbc, int n
 void mamba_ssd_rows(const MambaW& w, const float* dt, int ldt, __half* xbc, int n, float* ssm_state, cudaStream_t s);
 // y16[t] = rmsnorm over groups of 512 of y * silu(z), times the norm weight.
 void gated_norm_rows(const MambaW& w, const float* zx, const float* xbc, int n, __half* y16, cudaStream_t s);
+void gated_norm_rows(const MambaW& w, const __half* zx, const __half* xbc, int n, __half* y16, cudaStream_t s);
 // gated_norm_rows and gemm_quant_x8 of its y16 in one pass: q [n][4096] e4m3, sx [n][32] (the same bytes).
 void gated_norm_rows_q8(const MambaW& w, const float* zx, const float* xbc, int n, uint8_t* q, float* sx, cudaStream_t s);
 void gated_norm_rows_q8(const MambaW& w, const __half* zx, const float* xbc, int n, uint8_t* q, float* sx, cudaStream_t s);
 void gated_norm_rows_q8(const MambaW& w, const __half* zx, const __half* xbc, int n, uint8_t* q, float* sx, cudaStream_t s);
+#ifndef CASCADE3_N1X
+// The same norms with their rows in 8-bit whole numbers, ready for a product (gemm_i8.h); inv as in rmsnorm_rows_q8w. T and
+// Y: float or fp16 (fp16 xbc only with fp16 zx).
+void rmsnorm_rows_i8(const float* x, const float* w, int n, const I8Rows& out, float* inv, cudaStream_t s);
+template <class T, class Y>
+void gated_norm_rows_i8(const MambaW& w, const T* zx, const Y* xbc, int n, const I8Rows& out, cudaStream_t s);
+#endif
 // The same in fp32, y32 [n][4096] (a verify step: the decode kernels' fp32 inputs).
 void gated_norm_rows_f32(const MambaW& w, const float* zx, const float* xbc, int n, float* y32, cudaStream_t s);
 
@@ -80,6 +91,10 @@ void assign_rows(const int* ids, int n, const int* offsets, int* gather, int* in
 void combine_rows(float* x, const int* inv, const float* wts, int n, const float* out, int c0, int c1, cudaStream_t s);
 // The same from fp16 outputs (the FP8 form's down product: half the bytes written and read again).
 void combine_rows(float* x, const int* inv, const float* wts, int n, const __half* out, int c0, int c1, cudaStream_t s);
+#ifndef CASCADE3_N1X
+// ... from outputs in whole numbers with a step per 16 (gemm_i8.h gemm_r8_grouped_i8_out): sy [..][168].
+void combine_rows_i8(float* x, const int* inv, const float* wts, int n, const int8_t* out, const __half* sy, int c0, int c1, cudaStream_t s);
+#endif
 #ifdef CASCADE3_N1X
 // The last combine of a MoE layer together with the next layer's norm: x[t] += the shared expert's output y[t] and the
 // experts' as in combine_rows_n4 (all in the N4 form, scales as e5 bytes), then rmsnorm_rows_n4 of that row into q, sc

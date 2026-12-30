@@ -4,6 +4,7 @@
 // usage: nh_gemm_bench [quick] [f16]   (f16: the products with f16 sums per stage, gemm.h GemmAcc)
 //        nh_gemm_bench f8                (the FP8 form as the prompt path runs it: dense products of 1K..16K rows,
 //                                         the shared expert's fused pair, an 8,192-row expert batch of a 16K chunk)
+//        nh_gemm_bench i8                (laptop: the exact, the FP8 and the whole-number form (gemm_i8.h) side by side)
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -17,6 +18,9 @@
 #include <vector>
 
 #include "nh/gemm/gemm.h"
+#ifndef CASCADE3_N1X
+#include "nh/gemm/gemm_i8.h"
+#endif
 #include "nh/prefill.h"
 
 #define CK(x)                                                                                              \
@@ -381,12 +385,135 @@ int f8_main() {
     return 0;
 }
 
+#ifndef CASCADE3_N1X
+// The laptop's three forms side by side: exact (f16 sums), 8-bit floats, 8-bit whole numbers. One after the other for each
+// shape, so that the GPU's clock is the same for the three.
+int i8_main() {
+    constexpr int kRows = 8192, kMaxK = 4096;
+    __half *x, *mid;
+    uint8_t *q, *qm;
+    float *sx, *sm;
+    void* y;
+    I8Rows r, rm;
+    const auto rows_for = [](I8Rows& v, size_t n, int k) {
+        CK(cudaMalloc(&v.q, n * k));
+        CK(cudaMalloc(&v.m, n * i8_stride(k) * 4));
+    };
+    constexpr size_t kPairs = 8192;   // the second product's rows at once, as the prompt path's batches
+    CK(cudaMalloc(&x, static_cast<size_t>(kRows) * kMaxK * 2));
+    CK(cudaMalloc(&q, static_cast<size_t>(kRows) * kMaxK));
+    CK(cudaMalloc(&sx, static_cast<size_t>(kRows) * (kMaxK / 128) * 4));
+    CK(cudaMalloc(&mid, kPairs * kSharedInter * 2));
+    CK(cudaMalloc(&qm, kPairs * kSharedInter));
+    CK(cudaMalloc(&sm, kPairs * (kSharedInter / 128) * 4));
+    CK(cudaMalloc(&y, static_cast<size_t>(kRows) * 10304 * 2));
+    rows_for(r, kRows, kMaxK);
+    rows_for(rm, kPairs, kSharedInter);
+    rm.unsigned_q = true;
+    fill_half<<<1024, 256>>>(x, static_cast<size_t>(kRows) * kMaxK, 7);
+    CK(cudaMemset(y, 0, static_cast<size_t>(kRows) * 10304 * 2));
+    const auto with_top = [](R8 w) {
+        uint8_t* t;
+        CK(cudaMalloc(&t, w.n));
+        row_tops_gpu(w.scl, w.n, w.k, t, nullptr);
+        w.top = t;
+        return w;
+    };
+    const auto line = [](const char* what, int n, int k, int rows, double a, double b, double c) {
+        const double fl = 2.0 * n * k * rows;
+        std::printf("RESULT %-24s %5dx%-4d rows %5d  exact %7.3f ms (%5.1f)  8-bit floats %7.3f (%5.1f)  whole %7.3f (%5.1f)\n", what, n, k,
+                    rows, a, tflops(fl, a), b, tflops(fl, b), c, tflops(fl, c));
+    };
+    const Shape shapes[] = {{"mamba in_proj", 10304, 2688, GemmEpi::store_f16, 0},
+                            {"mamba out_proj", 2688, 4096, GemmEpi::add_f32, 0},
+                            {"attn qkv", 4608, 2688, GemmEpi::store_f16, 0}};
+    for (const Shape& sh : shapes) {
+        R8 w = with_top(random_r8(sh.n, sh.k, 11));
+        gemm_quant_x8(x, sh.k, kRows, sh.k, q, sx, nullptr);
+        gemm_quant_i8(x, sh.k, kRows, sh.k, r, nullptr);
+        for (int rows : {64, 256, 1024, 4096}) {
+            const double a = time_ms([&] { gemm_r8(w, x, sh.k, rows, y, sh.n, sh.epi, nullptr, GemmAcc::f16); });
+            const double b = time_ms([&] { gemm_r8_f8(w, q, sx, rows, y, sh.n, sh.epi, nullptr); });
+            const double c = time_ms([&] { gemm_r8_i8(w, r, rows, y, sh.n, sh.epi, nullptr); });
+            line(sh.what, sh.n, sh.k, rows, a, b, c);
+        }
+        free_r8(w);
+    }
+    gemm_quant_x8(x, kHidden, kRows, kHidden, q, sx, nullptr);
+    gemm_quant_i8(x, kHidden, kRows, kHidden, r, nullptr);
+    {
+        R8 u = with_top(random_r8(kSharedInter, kHidden, 12)), d = with_top(random_r8(kHidden, kSharedInter, 13));
+        for (int rows : {1024, 4096}) {
+            line("shared up", u.n, u.k, rows, time_ms([&] { gemm_r8(u, x, kHidden, rows, mid, u.n, GemmEpi::relu2_f16, nullptr, GemmAcc::f16); }),
+                 time_ms([&] { gemm_r8_f8_q(u, q, sx, rows, qm, sm, nullptr); }), time_ms([&] { gemm_r8_i8_q(u, r, rows, rm, nullptr); }));
+            line("shared down", d.n, d.k, rows, time_ms([&] { gemm_r8(d, mid, d.k, rows, y, d.n, GemmEpi::add_f32, nullptr, GemmAcc::f16); }),
+                 time_ms([&] { gemm_r8_f8(d, qm, sm, rows, y, d.n, GemmEpi::add_f32, nullptr); }),
+                 time_ms([&] { gemm_r8_i8(d, rm, rows, y, d.n, GemmEpi::add_f32, nullptr); }));
+        }
+        free_r8(u);
+        free_r8(d);
+    }
+    // The experts of the chunk's first 8,192 pairs (or all of them), 128 experts with skewed shares of the pairs
+    Rng rng{12345};
+    std::vector<R8> up, down;
+    std::vector<double> pw(kE);
+    double psum = 0;
+    for (double& v : pw) psum += (v = std::exp(0.7 * rng.gauss()));
+    for (int e = 0; e < kE; ++e) {
+        up.push_back(with_top(random_r8(kInter, kHidden, 100 + e)));
+        down.push_back(with_top(random_r8(kHidden, kInter, 1000 + e)));
+    }
+    for (int tokens : {512, 2048, 8192}) {
+        std::vector<GemmGroup> g[2];
+        std::vector<int> gat, th16, th8;
+        for (int e = 0; e < kE; ++e) {
+            const int left = static_cast<int>(kPairs) - static_cast<int>(gat.size());
+            const int n = std::min(left, std::min(tokens, static_cast<int>(pw[e] / psum * tokens * kK + 0.5)));
+            if (n <= 0) continue;
+            g[0].push_back(GemmGroup{up[e].nib, up[e].scl, up[e].gscale, static_cast<int>(gat.size()), n, up[e].top});
+            g[1].push_back(GemmGroup{down[e].nib, down[e].scl, down[e].gscale, static_cast<int>(gat.size()), n, down[e].top});
+            for (int i = 0; i < n; ++i) gat.push_back(static_cast<int>(static_cast<int64_t>(i) * tokens / n));
+        }
+        const int ng = static_cast<int>(g[0].size()), total = static_cast<int>(gat.size());
+        const int n16 = gemm_grouped_tiles(g[0].data(), ng, th16), n8 = gemm_grouped_tiles(g[0].data(), ng, th8, kGemmTileRowsF8);
+        GemmGroup* dg;
+        int *t16, *t8, *ga;
+        CK(cudaMalloc(&dg, 2 * ng * sizeof(GemmGroup)));
+        CK(cudaMalloc(&t16, th16.size() * 4));
+        CK(cudaMalloc(&t8, th8.size() * 4));
+        CK(cudaMalloc(&ga, gat.size() * 4));
+        CK(cudaMemcpy(dg, g[0].data(), ng * sizeof(GemmGroup), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dg + ng, g[1].data(), ng * sizeof(GemmGroup), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(t16, th16.data(), th16.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(t8, th8.data(), th8.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(ga, gat.data(), gat.size() * 4, cudaMemcpyHostToDevice));
+        std::printf("RESULT experts of %d tokens: %d of them, %d pairs, %d tiles\n", tokens, ng, total, n8);
+        line("experts up", kInter, kHidden, total, time_ms([&] {
+                 gemm_r8_grouped(dg, kInter, kHidden, t16, n16, x, kHidden, ga, mid, kInter, GemmEpi::relu2_f16, nullptr, GemmAcc::f16); }),
+             time_ms([&] { gemm_r8_grouped_f8_q(dg, kInter, kHidden, t8, n8, q, sx, ga, qm, sm, nullptr); }), time_ms([&] { gemm_r8_grouped_i8_q(dg, kInter, kHidden, t8, n8, r, ga, total, rm, nullptr); }));
+        line("experts down", kHidden, kInter, total, time_ms([&] {
+                 gemm_r8_grouped(dg + ng, kHidden, kInter, t16, n16, mid, kInter, nullptr, y, kHidden, GemmEpi::store_f16, nullptr, GemmAcc::f16); }),
+             time_ms([&] { gemm_r8_grouped_f8(dg + ng, kHidden, kInter, t8, n8, qm, sm, nullptr, y, kHidden, GemmEpi::store_f16, nullptr); }),
+             time_ms([&] { gemm_r8_grouped_i8_out(dg + ng, kHidden, kInter, t8, n8, rm, static_cast<int8_t*>(y), mid, nullptr); }));
+        CK(cudaGetLastError());
+        for (void* v : {static_cast<void*>(dg), static_cast<void*>(t16), static_cast<void*>(t8), static_cast<void*>(ga)}) CK(cudaFree(v));
+    }
+    const double tq = time_ms([&] { gemm_quant_i8(x, kHidden, 1024, kHidden, r, nullptr); });
+    std::printf("RESULT gemm_quant_i8 of 1024x2688: %.3f ms\n", tq);
+    return 0;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
     bool quick = false;
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "f8") == 0) return f8_main();
+#ifndef CASCADE3_N1X
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "i8") == 0) return i8_main();
+#endif
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "quick") == 0) quick = true;
         if (std::strcmp(argv[i], "f16") == 0) g_acc = GemmAcc::f16;

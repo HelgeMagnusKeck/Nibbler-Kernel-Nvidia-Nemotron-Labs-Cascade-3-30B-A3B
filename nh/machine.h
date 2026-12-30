@@ -27,6 +27,7 @@ inline constexpr int kCopyRows = kVerifyRows;
 inline constexpr int kPromptChunkRows = 16384, kPromptSubRows = 8192, kPromptBatchRows = 49152, kPromptSlots = 1,
                      kPromptCombine = 2, kPromptMin = 12;
 inline constexpr bool kPromptF8 = true;   // the prompt path's products in the FP8 form (prefill_run.h Sizes::f8)
+inline constexpr bool kPromptI8 = false;
 #else
 inline constexpr int kSMs = 36;
 inline constexpr bool kHasCorePool = true;
@@ -35,8 +36,9 @@ inline constexpr bool kRowSteps = false;
 inline constexpr int kCopyRows = 256;
 inline constexpr int kPromptChunkRows = 16384, kPromptSubRows = 1024, kPromptBatchRows = 8192, kPromptSlots = 32,
                      kPromptCombine = 4, kPromptMin = 48;
-// Exact here: after a read in the FP8 form the replies that repeat a file drop lines and change words.
-inline constexpr bool kPromptF8 = false;
+// In 8-bit whole numbers (prefill_run.h Sizes::i8): after a read with 8-bit floats the replies that repeat a file drop
+// lines and change words, after this one no more than after an exact read.
+inline constexpr bool kPromptF8 = true, kPromptI8 = true;
 #endif
 
 }  // namespace fp4::nh

@@ -795,6 +795,8 @@ struct Model::Impl {
             if (const char* v = std::getenv("CASCADE3_PREFILL_SLOTS")) psz.slots = std::atoi(v);   // to compare
             psz.f16_sums = opt.prompt_f16_sums;
             psz.f8 = opt.prompt_f8;
+            psz.i8 = opt.prompt_f8 && opt.prompt_i8;
+            psz.exact = opt.prompt_exact;
             psz.moe4 = opt.prompt_moe4;
             psz.attn4 = opt.prompt_attn4;
             psz.pv16 = opt.prompt_pv16;
@@ -1230,6 +1232,8 @@ struct Model::Impl {
             if (const char* v = std::getenv("CASCADE3_PREFILL_SLOTS")) psz.slots = std::atoi(v);   // to compare
             psz.f16_sums = opt.prompt_f16_sums;
             psz.f8 = opt.prompt_f8;
+            psz.i8 = opt.prompt_f8 && opt.prompt_i8;
+            psz.exact = opt.prompt_exact;
             psz.moe4 = opt.prompt_moe4;
             psz.attn4 = opt.prompt_attn4;
             psz.pv16 = opt.prompt_pv16;

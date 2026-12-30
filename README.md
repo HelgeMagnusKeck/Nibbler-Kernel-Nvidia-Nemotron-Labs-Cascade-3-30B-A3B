@@ -3,7 +3,7 @@
 **Kernel for the [Nibbler Server](https://github.com/HelgeMagnusKeck/Nibbler).** Runs Nemotron-Labs-Cascade-3 30B A3B on NVIDIA N1X, GB10 and RTX 4070 laptops. A preview.
 
 <p align="center">
-  <img src="docs/readme/stats.svg" alt="Nibbler kernel for Nemotron Cascade-3: Cascade-3 NVFP4 NVIDIA&#x27;s Nemotron 30B A3B; RTX Spark N1X laptops, Windows on Arm; DGX Spark GB10, Linux (DGX OS); RTX 4070 8 GB laptops with an Intel or AMD CPU. Speeds: 841 tok/s rewriting a C++ file (C# 325, JavaScript 194); 347 tok/s editing a file like an agent (C++, C# and JavaScript: 282-347); 151 tok/s writing new code, one request (138-151 in the three languages); 292 tok/s 8 requests at once, in total (242 with 4, 189 with 2); 19,799 tok/s prefill of an 8K prompt (14,896 at 64K, 11,131 at 128K); 243 tok/s mean speed of 15 writing tests (prose: 147, mean of 6). nvidia/Nemotron-Labs-Cascade-3-30B-A3B: 0.182 KL vs BF16, nats (same top token 83.5 %); 256K context (20.3 GB of GPU memory)" width="100%">
+  <img src="docs/readme/stats.svg" alt="Nibbler kernel for Nemotron Cascade-3: Cascade-3 NVFP4 NVIDIA&#x27;s Nemotron 30B A3B; RTX Spark N1X laptops, Windows on Arm; DGX Spark GB10, Linux (DGX OS); RTX 4070 8 GB laptops with an Intel or AMD CPU. Speeds: 955 tok/s rewriting a C++ file (C# 303, JavaScript 183); 344 tok/s editing a file like an agent (C++, C# and JavaScript: 316-344); 151 tok/s writing new code, one request (136-151 in the three languages); 304 tok/s 8 requests at once, in total (248 with 4, 186 with 2); 19,185 tok/s prefill of a 16K prompt (14,781 at 64K, 11,272 at 128K); 250 tok/s mean speed of 15 writing tests (prose: 141, mean of 6). nvidia/Nemotron-Labs-Cascade-3-30B-A3B: 0.182 KL vs BF16, nats (same top token 83.5 %); 256K context (20.3 GB of GPU memory)" width="100%">
 </p>
 
 <div align="center">
@@ -13,7 +13,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/readme/stats-rtx4070.svg" alt="Nibbler kernel for Nemotron Cascade-3: RTX 4070 8 GB laptop GPU, up to 115 W; i7-13800H 6 fast and 8 small cores; 64 GB DDR5-5200 system memory; 850 experts about, of 2,944, on the GPU. Speeds: 506 tok/s rewriting a file (563 after a prompt of 40K); 524 tok/s editing a file (one method added to a header); 98 tok/s writing new code, one request (3.9x Magnitude, about 2x llama.cpp); 103 tok/s thinking, then code (prose: 101); 4,597 tok/s prefill of an 8K prompt (3,785 at 60K); 5.0 s for a whole rewrite (a header file read and written)" width="100%">
+  <img src="docs/readme/stats-rtx4070.svg" alt="Nibbler kernel for Nemotron Cascade-3: RTX 4070 8 GB laptop GPU, up to 115 W; i7-13800H 6 fast and 8 small cores; 64 GB DDR5-5200 system memory; 850 experts about, of 2,944, on the GPU. Speeds: 479 tok/s rewriting a file (470 after a prompt of 40K); 515 tok/s editing a file (one method added to a header); 105 tok/s writing new code, one request (4.1x Magnitude, about 2x llama.cpp); 104 tok/s thinking, then code (prose: 101); 6,580 tok/s prefill of an 8K prompt (6,614 at 60K); 5.1 s for a whole rewrite (a header file read and written)" width="100%">
 </p>
 
 <div align="center">
@@ -38,7 +38,7 @@ which:
 - **Drafts, checked in the same step.** They come from the prompt, from the client's `prediction` and, if you like, from a
   small second model, the DFlash 2 drafter. While a reply repeats a longer text, a step checks up to 128 tokens on the RTX
   Spark and up to 256 on the RTX 4070 laptop.
-- **Prompts at up to 19,800 tokens per second** on the RTX Spark, in number formats made for reading.
+- **Prompts at up to 19,200 tokens per second** on the RTX Spark, in number formats made for reading.
 - **Up to 8 requests at once** on the RTX Spark. A laptop with an 8 GB GPU takes one, and others wait.
 - **A model of 20.9 GB on a GPU with 8.** The GPU holds the experts used most and changes them while it writes; the
   processor's cores compute the others.
@@ -59,20 +59,20 @@ Tokens per second on a laptop with the RTX Spark, with 8 slots and `prompt-4bit`
 
 ```
 Reading a prompt     (█ = 400 tok/s)
-  8K tokens    █████████████████████████████████████████████████ 19,799
-  64K tokens   █████████████████████████████████████ 14,896
-  128K tokens  ████████████████████████████ 11,131
+  8K tokens    ████████████████████████████████████████████████ 19,063
+  64K tokens   █████████████████████████████████████ 14,781
+  128K tokens  ████████████████████████████ 11,272
 
 Writing, one request     (█ = 20 tok/s; ▒ = spread over C++ / C# / JS)
-  New code                ███████▒ 138-151
-  Editing a file          ██████████████▒▒▒ 282-347
-  Rewriting a whole file  ██████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 194-841
-  Prose, mean of 6 tests  ███████ 147
+  New code                ███████▒ 136-151
+  Editing a file          ████████████████▒ 316-344
+  Rewriting a whole file  █████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 183-955
+  Prose, mean of 6 tests  ███████ 141
 
 Several requests at once, all together     (█ = 10 tok/s)
-  2 requests  ███████████████████ 189
-  4 requests  ████████████████████████ 242
-  8 requests  █████████████████████████████ 292
+  2 requests  ███████████████████ 186
+  4 requests  █████████████████████████ 248
+  8 requests  ██████████████████████████████ 304
 ```
 
 And on a laptop with an RTX 4070 and 8 GB, with the standard options. Its tests are other ones, so compare the two only
@@ -80,17 +80,17 @@ roughly:
 
 ```
 Reading a prompt     (█ = 100 tok/s)
-  8K tokens   ██████████████████████████████████████████████ 4,597
-  60K tokens  ██████████████████████████████████████ 3,785
+  8K tokens   ██████████████████████████████████████████████████████████████████ 6,580
+  60K tokens  ██████████████████████████████████████████████████████████████████ 6,614
 
 Writing new code     (█ = 2 tok/s)
   Magnitude  █████████████ 25.3
   llama.cpp  ███████████████████▒▒▒▒▒▒▒ 38-52   over its writing tests
-  Nibbler    █████████████████████████████████████████████████ 98
+  Nibbler    ████████████████████████████████████████████████████ 105
 
 Rewriting a file     (█ = 10 tok/s)
   Magnitude  ███ 32.1   a shorter file
-  Nibbler    ███████████████████████████████████████████████████ 506
+  Nibbler    ████████████████████████████████████████████████ 479
 ```
 
 Files are rewritten so fast because most of the reply is copied from the prompt. [BENCHMARKS.md](BENCHMARKS.md) has every

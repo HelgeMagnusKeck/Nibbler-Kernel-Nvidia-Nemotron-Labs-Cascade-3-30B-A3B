@@ -32,10 +32,10 @@ namespace {
 
 int usage() {
     std::fprintf(stderr,
-                 "cascade3_nh_run [--dir <checkpoint>] [--stats routing_stats.json] [--ctx N] [--budget-mib N] [--reserve-mib N] [--no-hint] [--no-adapt] [--adapt-spares N] [--adapt-half-life T] [--adapt-margin M] [--f32-sums] [--f8 | --no-f8] [--no-pv16] [--no-kv8] [--no-k8attn] [--moe4] [--attn4] [--prefill-rows N] [--prefill-min N] [--prefill-slots N] [--prefill-batch-rows N]\n"
+                 "cascade3_nh_run [--dir <checkpoint>] [--stats routing_stats.json] [--ctx N] [--budget-mib N] [--reserve-mib N] [--no-hint] [--no-adapt] [--adapt-spares N] [--adapt-half-life T] [--adapt-margin M] [--f32-sums] [--f8 | --i8 | --no-f8] [--exact <parts>] [--no-pv16] [--no-kv8] [--no-k8attn] [--moe4] [--attn4] [--prefill-rows N] [--prefill-min N] [--prefill-slots N] [--prefill-batch-rows N]\n"
                  "       [--prefill-sub-rows N] [--prefill-cpu-rows N] [--stream-frac F]\n"
                  "       (--ids <file of token ids> | --tokens <id,id,...>) [-n <decode tokens>] [--logits <out.bin>]\n"
-                 "       [--bench <ids>,<ids>,... [--save-ids <prefix>]] [--rows-bench <steps> [--rows <n>,<n>,...] [--verify-prof]] [--follow <reply ids> [--at <place>]] [--parts <ids>=<reply>,...] (with --spec N: written with drafts)\n"
+                 "       [--bench <ids>,<ids>,... [--save-ids <prefix>]] [--rows-bench <steps> [--rows <n>,<n>,...] [--verify-prof]] [--follow <reply ids> [--at <place>]] [--parts <ids>=<reply>,... [--sets <parts>,...]] [--steer <file> [--sets <parts>,...]] (with --spec N: written with drafts)\n"
                  "       [--drafter-dir <folder> [--ab] [--draft-fixed K] [--drafts-out <file>]] (a draft model for --spec; --ab: --bench writes each reply without, with, with, without it)\n"
                  "       [--save-ids <file>] [--force <ids> --force-out <logits.bin>] [--repeat N] [--profile <tokens>] [--trace <pos,pos,...> --trace-out <file>] [--taps-out <file> [--taps-gen N] [--tap-layers a,b,...]]\n");
     return 2;
@@ -287,16 +287,37 @@ int follow(nh::Model& model, const std::vector<int32_t>& ids, const std::vector<
     return 0;
 }
 
-// --parts <prompt>:<reply>,...: which part of the FP8 prompt read moves the model. Each prompt is read exactly and then with
-// each set of exact parts; after it 160 plain steps are led along the reply. Printed: how far the leads of the reply's
-// tokens are from those after the exact read (nats, average and the 90 % place), and the read's time.
-int parts(nh::Model& model, const std::string& list, int repeat) {
+// --parts <prompt>=<reply>,...: which part of a prompt read in 8 bits (--f8, --i8) moves the model. Each prompt (up to 1,024
+// tokens) is read exactly and then with each set of exact parts; after it 160 plain steps are led along the reply. Printed:
+// how far the leads of the reply's tokens are from those after the exact read (nats, average and the 90 % place), the KL
+// from the exact read's probabilities, the share of equal first choices, and the read's time. --sets: only these sets (prefill_run.cpp `exact`), after the exact
+// read and the exact read with sums in f32 (how little it takes); all of them take four minutes.
+std::vector<int> part_sets(const std::string& sets) {
+    std::vector<int> set;
+    for (size_t a = 0; a < sets.size(); a = std::min(sets.find(',', a), sets.size() - 1) + 1) set.push_back(std::atoi(sets.c_str() + a));
+    return set;
+}
+
+int parts(nh::Model& model, const std::string& list, int repeat, const std::string& sets) {
     const auto bad = [](const Error& e) { std::fprintf(stderr, "parts: %s\n", e.message.c_str()); return 1; };
-    constexpr int kSets[] = {15, 15, 0, 1, 2, 4, 8, 3, 5, 9, 7, 11, 13, 14, 12};
-    constexpr int kSetsN = static_cast<int>(std::size(kSets)), kPlaces = 160;
-    std::vector<float> all[kSetsN];
-    double secs[kSetsN] = {};
-    std::vector<float> lg;
+    constexpr int kPlaces = 160;
+    std::vector<int> set = part_sets(sets.empty() ? "192,0,32,64,1,2,4,8,3,5,9,7,11,13,14,12" : sets);
+    set.insert(set.begin(), {15, 31});
+    const int kSetsN = static_cast<int>(set.size());
+    std::vector<std::vector<float>> all(set.size());
+    std::vector<double> secs(set.size()), kl(set.size());
+    std::vector<int> same(set.size());
+    std::vector<float> lg, sure;   // sure: the exact read's log probabilities at every place
+    // log softmax in place; the first choice
+    const auto log_probs = [](std::vector<float>& v) {
+        const size_t top = static_cast<size_t>(std::max_element(v.begin(), v.end()) - v.begin());
+        double sum = 0;
+        for (float x : v) sum += std::exp(static_cast<double>(x) - v[top]);
+        const float off = static_cast<float>(v[top] + std::log(sum));
+        for (float& x : v) x -= off;
+        return top;
+    };
+    std::vector<size_t> first;
     for (size_t a = 0; a < list.size();) {
         const size_t b = std::min(list.find(',', a), list.size()), mid = list.find('=', a);
         std::vector<int32_t> ids, ref;
@@ -305,7 +326,7 @@ int parts(nh::Model& model, const std::string& list, int repeat) {
         const int n = std::min(kPlaces, static_cast<int>(ref.size()));
         std::vector<float> exact(n);
         for (int s = 0; s < kSetsN; ++s) {
-            model.prompt_exact_parts(kSets[s]);
+            model.prompt_exact_parts(set[s]);
             double best = 1e9;
             for (int i = 0; i < repeat; ++i) {
                 if (auto e = model.reset(); !e) return bad(e.error());
@@ -316,6 +337,18 @@ int parts(nh::Model& model, const std::string& list, int repeat) {
             secs[s] += best;
             for (int at = 0; at < n; ++at) {
                 if (auto e = model.logits(lg); !e) return bad(e.error());
+                const size_t top = log_probs(lg);
+                if (s == 0) {
+                    if (at == 0) sure.clear(), first.clear();
+                    sure.insert(sure.end(), lg.begin(), lg.end());
+                    first.push_back(top);
+                } else {
+                    const float* p = sure.data() + static_cast<size_t>(at) * lg.size();
+                    double sum = 0;
+                    for (size_t i = 0; i < lg.size(); ++i) sum += std::exp(static_cast<double>(p[i])) * (static_cast<double>(p[i]) - lg[i]);
+                    kl[s] += sum;
+                    same[s] += top == first[at];
+                }
                 const float mine = lg[ref[at]];
                 lg[ref[at]] = -1e30f;
                 const float lead = mine - *std::max_element(lg.begin(), lg.end());
@@ -331,9 +364,74 @@ int parts(nh::Model& model, const std::string& list, int repeat) {
         std::sort(o.begin(), o.end());
         double sum = 0;
         for (float x : o) sum += x;
-        std::printf("exact:%s%s%s%s%s lead off by %.3f on average, 90 %% %.2f; read %.3f s\n", kSets[s] & 1 ? " mamba" : "", kSets[s] & 2 ? " attention" : "",
-                    kSets[s] & 4 ? " shared" : "", kSets[s] & 8 ? " experts" : "", kSets[s] ? "" : " none", sum / o.size(), o[o.size() * 9 / 10], secs[s]);
+        std::printf("exact:%s%s%s%s%s%s%s%s%s lead off by %.3f on average, 90 %% %.2f; KL %.4f, first choice equal %.1f %%; read %.3f s\n", set[s] & 1 ? " mamba" : "", set[s] & 2 ? " attention" : "",
+                    set[s] & 4 ? " shared" : "", set[s] & 8 ? " experts" : "", set[s] & 16 ? " (f32 sums)" : "", set[s] & 32 ? " dt" : "", set[s] & 64 ? " mamba-out" : "", set[s] & 128 ? " attention-out" : "", set[s] ? "" : " none", sum / o.size(), o[o.size() * 9 / 10],
+                    kl[s] / static_cast<double>(o.size()), 100.0 * same[s] / static_cast<double>(o.size()), secs[s]);
     }
+    return 0;
+}
+
+// --steer <file>: the file has pairs <prompt>=<right reply>,... (tests/reference/edit_tasks.py --ids). After each read the
+// model is led along the right reply in its widest steps, and every place where it would choose another token counts: how
+// a form of the prompt read changes what it copies, without the luck of single replies. --sets: the exact parts of each
+// pass (prefill_run.cpp `exact`), 15 the exact read; with one of 4 or 8 in it give --exact the same or more.
+int steer(nh::Model& model, const char* file, const std::string& sets) {
+    const auto bad = [](const Error& e) { std::fprintf(stderr, "steer: %s\n", e.message.c_str()); return 1; };
+    std::ifstream f(file);
+    std::string list;
+    if (!std::getline(f, list)) return 2;
+    const std::vector<int> set = part_sets(sets);
+    std::vector<std::pair<std::vector<int32_t>, std::vector<int32_t>>> text;
+    for (size_t a = 0; a < list.size();) {
+        const size_t b = std::min(list.find(',', a), list.size()), mid = list.find('=', a);
+        text.emplace_back();
+        if (mid >= b || !read_ids(list.substr(a, mid - a).c_str(), text.back().first) ||
+            !read_ids(list.substr(mid + 1, b - mid - 1).c_str(), text.back().second)) return 2;
+        a = b + 1;
+    }
+    std::vector<int32_t> got;
+    std::vector<int> all(set.size(), 0);
+    std::vector<double> read(set.size(), 0.0);
+    size_t places = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        const auto& [ids, ref] = text[i];
+        const int n = static_cast<int>(ref.size());
+        std::printf("steer %2zu: %5zu + %5d tokens, left at", i, ids.size(), n);
+        for (size_t s = 0; s < set.size(); ++s) {
+            model.prompt_exact_parts(set[s]);
+            if (auto e = model.reset(); !e) return bad(e.error());
+            const double t0 = now_s();
+            auto first = model.prefill(ids);
+            if (!first) return bad(first.error());
+            read[s] += now_s() - t0;
+            int left = *first != ref[0];
+            if (left)
+                if (auto e = model.set_next(ref[0]); !e) return bad(e.error());
+            for (int at = 0; at + 1 < n;) {
+                const int k = std::min(model.most_rows(), n - at) - 1;
+                got.clear();
+                if (k < 1) {
+                    auto t = model.step();
+                    if (!t) return bad(t.error());
+                    got.push_back(*t);
+                } else if (auto e = model.verify(std::span(ref).subspan(at + 1, k), got); !e) {
+                    return bad(e.error());
+                }
+                at += static_cast<int>(got.size());
+                if (at < n && got.back() != ref[at]) {
+                    ++left;
+                    if (auto e = model.set_next(ref[at]); !e) return bad(e.error());
+                }
+            }
+            all[s] += left;
+            std::printf(" %4d", left);
+            std::fflush(stdout);
+        }
+        std::printf("\n");
+        places += ref.size();
+    }
+    for (size_t s = 0; s < set.size(); ++s)
+        std::printf("RESULT exact parts %2d: left %4d times in %zu places, %.2f a thousand; reads %.2f s\n", set[s], all[s], places, 1e3 * all[s] / static_cast<double>(places), read[s]);
     return 0;
 }
 
@@ -406,6 +504,7 @@ int main(int argc, char** argv) {
     std::vector<int32_t> reply;            // --follow
     int place = 0;                         // --at
     std::string parts_list;                // --parts
+    std::string steer_file, sets;   // --steer, --sets
     int rows_reps = 0;                     // --rows-bench
     bool verify_prof = false;              // --verify-prof
     const char* trace_out = nullptr;
@@ -433,7 +532,9 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(a, "--adapt-margin") && (v = next())) opt.adapt_margin = static_cast<float>(std::atof(v));
         else if (!std::strcmp(a, "--f32-sums")) opt.prompt_f16_sums = false;
         else if (!std::strcmp(a, "--no-f8")) opt.prompt_f8 = false;
-        else if (!std::strcmp(a, "--f8")) opt.prompt_f8 = true;
+        else if (!std::strcmp(a, "--f8")) opt.prompt_f8 = true, opt.prompt_i8 = false, opt.prompt_exact = 0;
+        else if (!std::strcmp(a, "--exact") && (v = next())) opt.prompt_exact = std::atoi(v);
+        else if (!std::strcmp(a, "--i8")) opt.prompt_f8 = opt.prompt_i8 = true;
         else if (!std::strcmp(a, "--moe4")) opt.prompt_moe4 = true;
         else if (!std::strcmp(a, "--attn4")) opt.prompt_attn4 = true;
         else if (!std::strcmp(a, "--no-pv16")) opt.prompt_pv16 = false;
@@ -467,6 +568,8 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(a, "-n") && (v = next())) n = std::atoi(v);
         else if (!std::strcmp(a, "--bench") && (v = next())) bench_files = v;
         else if (!std::strcmp(a, "--parts") && (v = next())) parts_list = v;
+        else if (!std::strcmp(a, "--steer") && (v = next())) steer_file = v;
+        else if (!std::strcmp(a, "--sets") && (v = next())) sets = v;
         else if (!std::strcmp(a, "--at") && (v = next())) place = std::atoi(v);
         else if (!std::strcmp(a, "--rows-bench") && (v = next())) rows_reps = std::atoi(v);
         else if (!std::strcmp(a, "--follow") && (v = next())) {
@@ -498,7 +601,7 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(a, "--force-out") && (v = next())) force_out = v;
         else return usage();
     }
-    if (ids.empty() && bench_files.empty() && parts_list.empty()) return usage();
+    if (ids.empty() && bench_files.empty() && parts_list.empty() && steer_file.empty()) return usage();
 
     if (taps_out || !opt.verify_graph) opt.prefill_slots = std::max(opt.prefill_slots, 10);   // these steps copy the Mamba states there
     if (auto d = nibbler::gpu::start(); !d) return std::fprintf(stderr, "%s\n", d.error().message.c_str()), 1;
@@ -509,7 +612,8 @@ int main(int argc, char** argv) {
     }
     nh::Model& model = **m;
     if (!bench_files.empty()) return bench(model, bench_files, n, repeat, spec, fixed_k, ngram_max, ngram_min, ab && model.has_drafter(), model.has_drafter() ? draft_fixed : -1, ids_out);
-    if (!parts_list.empty()) return parts(model, parts_list, repeat);
+    if (!steer_file.empty()) return steer(model, steer_file.c_str(), sets.empty() ? "15,192" : sets);
+    if (!parts_list.empty()) return parts(model, parts_list, repeat, sets);
     if (place > 0 && place < static_cast<int>(reply.size())) return lean(model, ids, reply, place, repeat, rows_only);
     if (reply.size() > 1) return follow(model, ids, reply, repeat);
     if (rows_reps > 0) return rows_bench(model, ids, rows_reps, verify_prof, rows_only);

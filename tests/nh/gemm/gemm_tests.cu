@@ -6,7 +6,8 @@
 // over the same e4m3 operands (bound: f16 sums, four roundings per 128 inputs) and their RMS error against the
 // unquantised sum, and gemm_r8_f8_q / gemm_r8_grouped_f8_q byte for byte against relu2_f16 + gemm_quant_x8. On the
 // N1X then the 4-bit form (gemm_n4.h): its X decoded on the CPU, the products against a double sum over that X, the
-// rows they write as the next product's X, and their RMS error against the unquantised sum. Prints the worst error per
+// rows they write as the next product's X, and their RMS error against the unquantised sum. On the laptop the form in
+// 8-bit whole numbers (gemm_i8.h), bit for bit against the same arithmetic on the CPU. Prints the worst error per
 // case; exits 0 or 1.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -24,6 +25,9 @@
 #include "nh/gemm/gemm.h"
 #ifdef CASCADE3_N1X
 #include "nh/gemm/gemm_n4.h"
+#include "nh/prefill.h"
+#else
+#include "nh/gemm/gemm_i8.h"
 #include "nh/prefill.h"
 #endif
 #include "nh/quant.h"
@@ -950,6 +954,371 @@ void combine_norm_case(Rng& rng, int n) {
 }
 #endif
 
+#ifndef CASCADE3_N1X
+// ---- the whole-number form (gemm_i8.h): every output bit for bit against the same arithmetic on the CPU ----
+
+float f16_rn(float f) { return __half2float(__float2half_rn(f)); }
+
+struct I8Mat {
+    std::vector<int8_t> w;       // [n][k]
+    std::vector<float> scale;    // [n]: an output's factor
+    uint8_t* dtop = nullptr;
+};
+
+// The weights as gemm_i8.h defines them, from the code and the block scale of each. The largest scales of the host and of
+// the GPU must be the same bytes, and the largest weight of a row 127, or just below it.
+I8Mat i8_mat(const Mat& m) {
+    I8Mat r;
+    r.w.resize(static_cast<size_t>(m.n) * m.k);
+    r.scale.resize(m.n);
+    std::vector<uint8_t> t(m.n), g(m.n);
+    row_tops(m.scl.data(), m.n, m.k, t.data());
+    CK(cudaMalloc(&r.dtop, t.size()));
+    row_tops_gpu(m.dscl, m.n, m.k, r.dtop, nullptr);
+    CK(cudaMemcpy(g.data(), r.dtop, g.size(), cudaMemcpyDeviceToHost));
+    std::vector<int> top(m.n, 0);
+    parallel_for(m.n, [&](int n) {
+        const float big = e4m3_to_f32(t[n]);
+        const float f = big > 0.0f ? __half2float(__float2half_rz(std::min(127.0f * 32.0f / 6.0f / big, 65504.0f))) : 0.0f;
+        r.scale[n] = f > 0.0f ? 32.0f / f * m.gscale : 0.0f;
+        for (int c = 0; c < m.k; ++c) {
+            const float s = e4m3_to_f32(m.scl[(static_cast<size_t>(n / 8) * (m.k / 16) + c / 16) * kR8Scales + n % 8]);
+            const float code = s > 0.0f ? r8_value(m.nib.data(), m.scl.data(), 1.0f, m.k, n, c) / s : 0.0f;
+            const int w = static_cast<int>(std::nearbyint(static_cast<double>(code) * f16_rn(s * 64.0f * f) / 2048.0));
+            top[n] = std::max(top[n], std::abs(w));
+            r.w[static_cast<size_t>(n) * m.k + c] = static_cast<int8_t>(w);
+        }
+    });
+    int lo = 127, hi = 0;
+    for (int n = 0; n < m.n; ++n)
+        if (t[n]) lo = std::min(lo, top[n]), hi = std::max(hi, top[n]);
+    const bool ok = g == t && hi <= 127 && lo >= 80;   // (80: a block whose scale was rounded up may not reach code 6)
+    if (!ok) ++failures;
+    if (!ok) std::printf("i8 weights: host and GPU %s, a row's largest %d..%d  FAIL\n", g == t ? "equal" : "DIFFER", lo, hi);
+    return r;
+}
+
+// Rows on the CPU as I8Rows holds them.
+struct I8Act {
+    std::vector<int16_t> q;
+    std::vector<float> step;
+    std::vector<int> m;
+    std::vector<float> u;
+};
+// x [rows][ldx] in steps of `top`ths of the largest of 64.
+I8Act i8_act(const float* x, int ldx, int rows, int k, float top) {
+    const int ks = i8_steps(k);
+    const float most = i8_most(top > 127.0f);
+    I8Act a;
+    a.q.resize(static_cast<size_t>(rows) * k);
+    a.step.resize(static_cast<size_t>(rows) * ks);
+    a.m.resize(a.step.size());
+    a.u.resize(rows);
+    parallel_for(rows, [&](int r) {
+        const float* v = x + static_cast<size_t>(r) * ldx;
+        float* st = a.step.data() + static_cast<size_t>(r) * ks;
+        float big = 0.0f;
+        for (int g = 0; g < ks; ++g) {
+            float m = 0.0f;
+            for (int c = 64 * g; c < std::min(k, 64 * (g + 1)); ++c) m = std::max(m, std::fabs(v[c]));
+            st[g] = m / top;
+            big = std::max(big, st[g]);
+            const float up = m > 0.0f ? top / m : 0.0f;
+            for (int c = 64 * g; c < std::min(k, 64 * (g + 1)); ++c)
+                a.q[static_cast<size_t>(r) * k + c] = static_cast<int16_t>(std::nearbyint(static_cast<double>(v[c]) * up));
+        }
+        a.u[r] = big / most * 64.0f;
+        for (int g = 0; g < ks; ++g)
+            a.m[static_cast<size_t>(r) * ks + g] = big > 0.0f ? static_cast<int>(std::nearbyint(st[g] / big * most)) : 0;
+    });
+    return a;
+}
+
+struct I8Dev : I8Rows {
+    size_t nq, nm;
+    I8Dev(int rows, int k, bool uns) : nq(static_cast<size_t>(rows) * k), nm(static_cast<size_t>(rows) * i8_stride(k)) {
+        CK(cudaMalloc(&q, nq));
+        CK(cudaMalloc(&m, nm * 4));
+        CK(cudaMemset(q, 0xa5, nq));
+        CK(cudaMemset(m, 0xa5, nm * 4));
+        unsigned_q = uns;
+    }
+    void release() {
+        CK(cudaFree(q));
+        CK(cudaFree(m));
+    }
+};
+// The first rows on the GPU against `a`, the rest untouched.
+void i8_same(const char* what, const I8Dev& d, const I8Act& a, int k) {
+    std::vector<uint8_t> q(d.nq);
+    std::vector<uint32_t> m(d.nm);
+    CK(cudaMemcpy(q.data(), d.q, d.nq, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(m.data(), d.m, d.nm * 4, cudaMemcpyDeviceToHost));
+    const int ks = i8_steps(k), stride = i8_stride(k);
+    size_t bad = 0, outside = 0;
+    for (size_t i = 0; i < d.nq; ++i) i < a.q.size() ? bad += q[i] != static_cast<uint8_t>(a.q[i]) : outside += q[i] != 0xa5;
+    for (size_t i = 0; i < d.nm; ++i) {
+        const size_t r = i / stride;
+        const int g = static_cast<int>(i % stride);
+        uint32_t want = 0;
+        if (r < a.u.size()) {
+            if (g < ks) want = static_cast<uint32_t>(a.m[r * ks + g]);
+            else if (g == ks) std::memcpy(&want, &a.u[r], 4);
+            bad += m[i] != want;
+        } else {
+            outside += m[i] != 0xa5a5a5a5u;
+        }
+    }
+    const bool ok = bad == 0 && outside == 0;
+    if (!ok) ++failures;
+    std::printf("  %-56s %zu codes and steps differ, %zu written outside  %s\n", what, bad, outside, ok ? "PASS" : "FAIL");
+}
+
+// combine_rows_i8 on `rows` outputs of kHidden (q, st: the GPU's dq, ds): 40 tokens, each with up to 6 of them.
+void combine_case(Rng& rng, const int8_t* dq, const __half* ds, const std::vector<int8_t>& q, const std::vector<uint16_t>& st, int rows) {
+    constexpr int kT = 40;
+    const int c0 = 3, c1 = rows + 1;   // not all rows wait
+    std::vector<int> inv(kT * kTopK);
+    std::vector<float> wts(kT * kTopK), x(static_cast<size_t>(kT) * kHidden), want, got(x.size());
+    for (int& i : inv) i = rng.below(rows + 40) - 8;
+    for (int k = 0; k < kTopK; ++k) inv[k] = -1;   // a token without any
+    for (float& w : wts) w = std::fabs(static_cast<float>(rng.gauss()));
+    for (float& v : x) v = static_cast<float>(rng.gauss());
+    want = x;
+    for (int t = 0; t < kT; ++t)
+        for (int i = 0; i < kHidden; ++i) {
+            float acc = 0.0f;
+            for (int k = 0; k < kTopK; ++k) {
+                const int c = inv[t * kTopK + k];
+                if (c < c0 || c >= c1) continue;
+                __half s;
+                std::memcpy(&s, &st[(static_cast<size_t>(c - c0) * kHidden + i) / 16], 2);
+                const float w = wts[t * kTopK + k] * __half2float(s);
+                acc = std::fma(w, static_cast<float>(q[static_cast<size_t>(c - c0) * kHidden + i]), acc);
+            }
+            want[static_cast<size_t>(t) * kHidden + i] += acc;
+        }
+    float *dx, *dw;
+    int* di;
+    CK(cudaMalloc(&dx, x.size() * 4));
+    CK(cudaMalloc(&dw, wts.size() * 4));
+    CK(cudaMalloc(&di, inv.size() * 4));
+    CK(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dw, wts.data(), wts.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(di, inv.data(), inv.size() * 4, cudaMemcpyHostToDevice));
+    combine_rows_i8(dx, di, dw, kT, dq, ds, c0, c1, nullptr);
+    CK(cudaGetLastError());
+    CK(cudaMemcpy(got.data(), dx, got.size() * 4, cudaMemcpyDeviceToHost));
+    size_t bad = 0;
+    for (size_t i = 0; i < got.size(); ++i) bad += std::memcmp(&got[i], &want[i], 4) != 0;
+    if (bad) ++failures;
+    std::printf("  %-56s %zu of %zu values differ  %s\n", "combine_rows_i8 of these", bad, got.size(), bad ? "FAIL" : "PASS");
+    for (void* v : {static_cast<void*>(dx), static_cast<void*>(dw), static_cast<void*>(di)}) CK(cudaFree(v));
+}
+
+// Dense (counts empty: rows of X in order) or grouped with gather, padded tiles and empty groups. `epis` over signed rows; then,
+// fused, relu2 written as rows, and a product (back to `k` outputs, n % 64 == 0) that reads those: unsigned.
+void i8_case(Rng& rng, int n, int k, int rows, const std::vector<int>& counts, int pad, std::initializer_list<GemmEpi> epis,
+             bool fused, int nsplit = 0) {
+    const bool group = !counts.empty();
+    const int ng = group ? static_cast<int>(counts.size()) : 1;
+    int total = 0;
+    std::vector<Mat> mats, back;
+    std::vector<I8Mat> im, ib;
+    std::vector<GemmGroup> gr, gb;
+    for (int i = 0; i < ng; ++i) {
+        mats.push_back(make_mat(rng, n, k));
+        im.push_back(i8_mat(mats[i]));
+        const int c = group ? counts[i] : rows;
+        gr.push_back(GemmGroup{mats[i].dnib, mats[i].dscl, mats[i].gscale, total, c, im[i].dtop});
+        if (fused) {
+            back.push_back(make_mat(rng, k, n));
+            ib.push_back(i8_mat(back[i]));
+            gb.push_back(GemmGroup{back[i].dnib, back[i].dscl, back[i].gscale, total, c, ib[i].dtop});
+        }
+        total += c;
+    }
+    const int xrows = group ? std::max(1, total / 3 + 5) : rows, yrows = total + 2;
+    Act x = make_act(rng, xrows, k, k + (group ? 0 : 8));
+    std::vector<int> gather(total), of(total), tiles;
+    for (int i = 0; i < total; ++i) gather[i] = group ? rng.below(xrows) : i;
+    for (int g = 0; g < ng; ++g)
+        for (int i = 0; i < gr[g].rows; ++i) of[gr[g].row0 + i] = g;
+    int nt = gemm_grouped_tiles(gr.data(), ng, tiles, kGemmTileRowsF8) + pad;
+    tiles.resize(3 * nt, 0);
+    GemmGroup *dgr, *dgb;
+    int *dt, *dg;
+    CK(cudaMalloc(&dgr, ng * sizeof(GemmGroup)));
+    CK(cudaMalloc(&dgb, ng * sizeof(GemmGroup)));
+    CK(cudaMalloc(&dt, tiles.size() * 4 + 4));
+    CK(cudaMalloc(&dg, gather.size() * 4 + 4));
+    CK(cudaMemcpy(dgr, gr.data(), ng * sizeof(GemmGroup), cudaMemcpyHostToDevice));
+    if (fused) CK(cudaMemcpy(dgb, gb.data(), ng * sizeof(GemmGroup), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dt, tiles.data(), tiles.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dg, gather.data(), gather.size() * 4, cudaMemcpyHostToDevice));
+    std::printf("i8 %s %5dx%-5d %4d rows, %d matrices\n", group ? "grouped" : "dense  ", n, k, total, ng);
+
+    const I8Act a = i8_act(x.f.data(), x.ldx, xrows, k, 127.0f);
+    I8Dev d(xrows + 1, k, false);
+    gemm_quant_i8(x.d, x.ldx, xrows, k, d, nullptr);
+    CK(cudaGetLastError());
+    i8_same("gemm_quant_i8", d, a, k);
+
+    // Y [total][nn] on the CPU
+    const auto product = [&](const std::vector<I8Mat>& w, const I8Act& in, int nn, int kk, bool gathered) {
+        std::vector<float> y(static_cast<size_t>(total) * nn);
+        parallel_for(total, [&](int r) {
+            const I8Mat& mt = w[of[r]];
+            const size_t xr = gathered ? gather[r] : r;
+            const int ks = i8_steps(kk);
+            for (int o = 0; o < nn; ++o) {
+                const int8_t* wr = mt.w.data() + static_cast<size_t>(o) * kk;
+                const int16_t* q = in.q.data() + xr * kk;
+                int sum = 0;
+                for (int g = 0; g < ks; ++g) {
+                    int t = 0;
+                    for (int c = 64 * g; c < std::min(kk, 64 * (g + 1)); ++c) t += q[c] * wr[c];
+                    const int64_t p = static_cast<int64_t>(t) * in.m[xr * ks + g];
+                    if (p != static_cast<int>(p)) std::printf("a group's sum does not fit 32 bits\n"), std::exit(1);
+                    sum += static_cast<int>(p >> 6);
+                }
+                y[static_cast<size_t>(r) * nn + o] = static_cast<float>(sum) * mt.scale[o] * in.u[xr];
+            }
+        });
+        return y;
+    };
+    const std::vector<float> y = product(im, a, n, k, true);
+
+    // the values against the exact product: the error this form is about
+    {
+        double e2 = 0, r2 = 0;
+        for (int r = 0; r < std::min(total, 24); ++r)
+            for (int o = 0; o < n; o += 7) {
+                double s = 0;
+                for (int c = 0; c < k; ++c)
+                    s += static_cast<double>(mats[of[r]].w[static_cast<size_t>(o) * k + c]) * x.f[static_cast<size_t>(gather[r]) * x.ldx + c];
+                const double e = y[static_cast<size_t>(r) * n + o] - s;
+                e2 += e * e, r2 += s * s;
+            }
+        const double rms = std::sqrt(e2 / std::max(r2, 1e-300));
+        if (rms > 0.02) ++failures;
+        std::printf("  %-56s RMS %.4f  %s\n", "error against the unquantised product", rms, rms > 0.02 ? "FAIL" : "PASS");
+    }
+
+    const auto check = [&](GemmEpi e, const std::vector<float>& ref, int nn, const std::function<void(void*)>& launch, const char* what,
+                           int from, int to) {   // columns from..to of ref
+        const int w = to - from, es = is_f16(e) ? 2 : 4;
+        const size_t cells = static_cast<size_t>(yrows) * w;
+        std::vector<uint8_t> h(cells * es), want;
+        for (size_t i = 0; i < cells; ++i) {
+            const float v = static_cast<float>(rng.gauss());
+            const __half hv = __float2half_rn(v);
+            es == 2 ? std::memcpy(&h[2 * i], &hv, 2) : std::memcpy(&h[4 * i], &v, 4);
+        }
+        want = h;
+        for (int r = 0; r < total; ++r)
+            for (int o = 0; o < w; ++o) {
+                const size_t i = static_cast<size_t>(r) * w + o;
+                float v = ref[static_cast<size_t>(r) * nn + from + o], old;
+                if (e == GemmEpi::add_f32) std::memcpy(&old, &h[4 * i], 4), v = old + v;
+                if (e == GemmEpi::relu2_f16) v = std::max(v, 0.0f), v = std::min(v * v, 65504.0f);
+                const __half hv = __float2half_rn(v);
+                es == 2 ? std::memcpy(&want[2 * i], &hv, 2) : std::memcpy(&want[4 * i], &v, 4);
+            }
+        void* dy;
+        CK(cudaMalloc(&dy, h.size()));
+        CK(cudaMemcpy(dy, h.data(), h.size(), cudaMemcpyHostToDevice));
+        launch(dy);
+        CK(cudaGetLastError());
+        CK(cudaMemcpy(h.data(), dy, h.size(), cudaMemcpyDeviceToHost));
+        CK(cudaFree(dy));
+        size_t bad = 0;
+        for (size_t i = 0; i < cells; ++i) bad += std::memcmp(&h[i * es], &want[i * es], es) != 0;
+        if (bad) ++failures;
+        std::printf("  %-56s %zu of %zu values differ  %s\n", what, bad, cells, bad ? "FAIL" : "PASS");
+    };
+    R8 w = mats[0].r8();
+    w.top = im[0].dtop;
+    for (GemmEpi e : epis)
+        check(e, y, n, [&](void* o) {
+            if (group) gemm_r8_grouped_i8(dgr, n, k, dt, nt, d, dg, o, n, e, nullptr);
+            else gemm_r8_i8(w, d, total, o, n, e, nullptr);
+        }, epi_name(e), 0, n);
+    if (nsplit) {
+        __half* o1;
+        float* o2;
+        CK(cudaMalloc(&o1, static_cast<size_t>(yrows) * n * 2));
+        CK(cudaMalloc(&o2, static_cast<size_t>(yrows) * n * 4));
+        check(GemmEpi::store_f16, y, n, [&](void* o) {
+            gemm_r8_i8_split(w, d, total, static_cast<__half*>(o), nsplit, nsplit, o2, n - nsplit, nullptr); }, "split, first part", 0, nsplit);
+        check(GemmEpi::store_f32, y, n, [&](void* o) {
+            gemm_r8_i8_split(w, d, total, o1, nsplit, nsplit, static_cast<float*>(o), n - nsplit, nullptr); }, "split, second part", nsplit, n);
+        CK(cudaFree(o1));
+        CK(cudaFree(o2));
+    }
+    if (fused) {
+        std::vector<float> r2(y.size());
+        for (size_t i = 0; i < y.size(); ++i) {
+            const float v = std::max(y[i], 0.0f);
+            r2[i] = f16_rn(std::min(v * v, 65504.0f));
+        }
+        const I8Act b = i8_act(r2.data(), n, total, n, 255.0f);
+        I8Dev o(yrows, n, true);
+        if (group) gemm_r8_grouped_i8_q(dgr, n, k, dt, nt, d, dg, total, o, nullptr);
+        else gemm_r8_i8_q(w, d, total, o, nullptr);
+        CK(cudaGetLastError());
+        i8_same("relu2 as rows", o, b, n);
+        const std::vector<float> z = product(ib, b, k, n, false);
+        R8 wb = back[0].r8();
+        wb.top = ib[0].dtop;
+        for (GemmEpi e : {GemmEpi::store_f16, GemmEpi::add_f32})
+            check(e, z, k, [&](void* out) {
+                if (group) gemm_r8_grouped_i8(dgb, k, n, dt, nt, o, nullptr, out, k, e, nullptr);
+                else gemm_r8_i8(wb, o, total, out, k, e, nullptr);
+            }, e == GemmEpi::add_f32 ? "the next product, unsigned, add_f32" : "the next product, unsigned, store_f16", 0, k);
+        if (group && k % 128 == 0) {   // the same outputs as codes with a step per 16
+            const size_t nc = static_cast<size_t>(yrows) * k, ns = nc / 16;
+            std::vector<int8_t> q(nc), qw(nc, int8_t(0x5a));
+            std::vector<uint16_t> t(ns), tw(ns, 0x5a5a);
+            for (size_t i = 0; i < static_cast<size_t>(total) * k / 16; ++i) {
+                float m = 0.0f;
+                for (int c = 0; c < 16; ++c) m = std::max(m, std::fabs(z[16 * i + c]));
+                const __half st = __float2half_ru(std::min(m / 127.0f, 65504.0f));
+                std::memcpy(&tw[i], &st, 2);
+                const float up = __half2float(st) > 0.0f ? 1.0f / __half2float(st) : 0.0f;
+                for (int c = 0; c < 16; ++c) qw[16 * i + c] = static_cast<int8_t>(std::nearbyint(static_cast<double>(z[16 * i + c]) * up));
+            }
+            int8_t* dq;
+            __half* ds;
+            CK(cudaMalloc(&dq, nc));
+            CK(cudaMalloc(&ds, ns * 2));
+            CK(cudaMemset(dq, 0x5a, nc));
+            CK(cudaMemset(ds, 0x5a, ns * 2));
+            gemm_r8_grouped_i8_out(dgb, k, n, dt, nt, o, dq, ds, nullptr);
+            CK(cudaGetLastError());
+            CK(cudaMemcpy(q.data(), dq, nc, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(t.data(), ds, ns * 2, cudaMemcpyDeviceToHost));
+            size_t bad = 0;
+            for (size_t i = 0; i < nc; ++i) bad += q[i] != qw[i];
+            for (size_t i = 0; i < ns; ++i) bad += t[i] != tw[i];
+            if (bad) ++failures;
+            std::printf("  %-56s %zu of %zu values differ  %s\n", "the next product, outputs as codes", bad, nc + ns, bad ? "FAIL" : "PASS");
+            combine_case(rng, dq, ds, q, t, total);
+            CK(cudaFree(dq));
+            CK(cudaFree(ds));
+        }
+        o.release();
+    }
+    d.release();
+    for (void* v : {static_cast<void*>(dgr), static_cast<void*>(dgb), static_cast<void*>(dt), static_cast<void*>(dg), static_cast<void*>(x.d)})
+        CK(cudaFree(v));
+    for (Mat& m : mats) free_mat(m);
+    for (Mat& m : back) free_mat(m);
+    for (I8Mat& m : im) CK(cudaFree(m.dtop));
+    for (I8Mat& m : ib) CK(cudaFree(m.dtop));
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -1012,6 +1381,19 @@ int main() {
     n4_case(rng, 2688, 1856, 0, {40, 0, 3, 97, 130, 12}, 0, {GemmEpi::store_f16}, true);
     combine_norm_case(rng, 1);
     combine_norm_case(rng, 333);
+#endif
+#ifndef CASCADE3_N1X
+    std::printf("whole-number form\n");
+    const auto every = {GemmEpi::store_f32, GemmEpi::store_f16, GemmEpi::add_f32, GemmEpi::relu2_f16};
+    // One stage of inputs and part of one, one row, odd rows; then the engine's shapes, in_proj with its split; then groups:
+    // empty ones, padded tiles, around the tile height, several tiles; the experts' pair.
+    i8_case(rng, 192, 320, 1, {}, 0, every, true);
+    i8_case(rng, 320, 64, 77, {}, 0, every, true);
+    i8_case(rng, 10304, 2688, 37, {}, 0, {GemmEpi::store_f32}, false, 10240);
+    i8_case(rng, 2688, 4096, 200, {}, 0, {GemmEpi::add_f32}, false);
+    i8_case(rng, 3712, 2688, 133, {}, 0, {}, true);
+    i8_case(rng, 192, 320, 0, {0, 1, 63, 127, 128, 129, 0, 7, 257, 2}, 2, every, true);
+    i8_case(rng, 1856, 2688, 0, {40, 0, 3, 97, 130, 12}, 1, {}, true);
 #endif
     std::printf("%s (%d failed)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;

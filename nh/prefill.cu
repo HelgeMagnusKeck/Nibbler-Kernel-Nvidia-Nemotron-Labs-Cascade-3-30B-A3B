@@ -163,6 +163,61 @@ __global__ void __launch_bounds__(kNormWarps * 32) rmsnorm_q8w_kernel(const floa
     }
 }
 
+#ifndef CASCADE3_N1X
+constexpr int kNormStride = i8_stride(kHidden), kGatedStride = i8_stride(kMInner);
+// f * up as a whole number in the low byte: 1.5 * 2^23 more has rint() in its low bits
+__device__ __forceinline__ uint32_t code8(float f, float up) { return __float_as_uint(__fmaf_rn(f, up, 12582912.0f)) & 255u; }
+
+// rmsnorm_q8w_kernel's values as rows in 8-bit whole numbers (gemm_i8.h gemm_quant_i8): 64 inputs are half a warp's lanes,
+// and the warp sees the whole row, so it writes the steps as the products read them.
+__global__ void __launch_bounds__(kNormWarps * 32) rmsnorm_i8_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                                                   int n, uint8_t* __restrict__ q, int* __restrict__ m,
+                                                                   float* __restrict__ inv_out, float most) {
+    constexpr int kJ = kHidden / 128;
+    constexpr int kStride = kNormStride;
+    static_assert(kStride == 2 * kJ + 2);
+    const int row = blockIdx.x * kNormWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= n) return;
+    const float4* xr = reinterpret_cast<const float4*>(x + static_cast<size_t>(row) * kHidden);
+    float4 v[kJ];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kJ; ++j) {
+        v[j] = xr[j * 32 + lane];
+        ss += v[j].x * v[j].x + v[j].y * v[j].y + v[j].z * v[j].z + v[j].w * v[j].w;
+    }
+    ss = warp_sum(ss);
+    const float inv = rsqrtf(ss / kHidden + kEps);
+    if (inv_out && lane == 0) inv_out[row] = inv;
+    const float4* wr = reinterpret_cast<const float4*>(w);
+    uint8_t* qr = q + static_cast<size_t>(row) * kHidden;
+    float st[kJ], big = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kJ; ++j) {
+        const float4 wv = wr[j * 32 + lane];
+        const float f0 = __half2float(__float2half_rn(v[j].x * inv * wv.x));
+        const float f1 = __half2float(__float2half_rn(v[j].y * inv * wv.y));
+        const float f2 = __half2float(__float2half_rn(v[j].z * inv * wv.z));
+        const float f3 = __half2float(__float2half_rn(v[j].w * inv * wv.w));
+        float top = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+#pragma unroll
+        for (int d = 8; d > 0; d >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, d));
+        st[j] = top / 127.0f;
+        big = fmaxf(big, st[j]);
+        const float up = top > 0.0f ? 127.0f / top : 0.0f;
+        *reinterpret_cast<uint32_t*>(qr + j * 128 + 4 * lane) =
+            code8(f0, up) | (code8(f1, up) << 8) | (code8(f2, up) << 16) | (code8(f3, up) << 24);
+    }
+    big = fmaxf(big, __shfl_xor_sync(0xffffffffu, big, 16));
+    int* const mr = m + static_cast<size_t>(row) * kStride;
+    if ((lane & 15) == 0) {
+#pragma unroll
+        for (int j = 0; j < kJ; ++j) mr[2 * j + (lane >> 4)] = big > 0.0f ? static_cast<int>(rintf(st[j] / big * most)) : 0;
+        mr[2 * kJ + (lane >> 4)] = lane == 0 ? __float_as_int(big / most * (1 << kI8Shift)) : 0;
+    }
+}
+#endif
+
 // thread per (4 channels, kConvRun rows): the weights are read once and each input row once (a sliding window), with
 // 8- or 16-byte loads and float4 stores (against a thread per (channel, row), the conv of two 16K reads takes 145 / 125
 // ms instead of 168 / 139, the same outputs bit for bit).
@@ -622,11 +677,12 @@ __global__ void __launch_bounds__(256) scan_rows_exact_kernel(const float* __res
 }
 
 // block per (norm group, row), 512 threads
-template <class Out>
-__global__ void __launch_bounds__(512) gated_norm_rows_kernel(const float* __restrict__ zx, const float* __restrict__ xbc,
+template <class T, class Y, class Out>
+__global__ void __launch_bounds__(512) gated_norm_rows_kernel(const T* __restrict__ zx, const Y* __restrict__ xbc,
                                                               const float* __restrict__ w, Out* __restrict__ out) {
     const int t = blockIdx.y, i = blockIdx.x * kMNormGroup + threadIdx.x;
-    const float v = xbc[static_cast<size_t>(t) * kMConv + i] * silu(zx[static_cast<size_t>(t) * kMInProj + i]);
+    const float v = static_cast<float>(xbc[static_cast<size_t>(t) * kMConv + i]) *
+                    silu(static_cast<float>(zx[static_cast<size_t>(t) * kMInProj + i]));
     __shared__ float red[16];
     float ss = warp_sum(v * v);
     if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
@@ -681,6 +737,43 @@ __global__ void __launch_bounds__(512) gated_norm_rows_q8_kernel(const T* __rest
     if ((lane & 3) == 0)
         *reinterpret_cast<uint32_t*>(q + static_cast<size_t>(t) * kMInner + i) = b | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
+
+#ifndef CASCADE3_N1X
+// gated_norm_rows_q8_kernel's values as rows in 8-bit whole numbers: 64 inputs are two warps of the block. A block sees one
+// of the row's groups, so the steps are left as floats (gemm_i8_finish_steps).
+template <class T, class Y>
+__global__ void __launch_bounds__(512) gated_norm_rows_i8_kernel(const T* __restrict__ zx, const Y* __restrict__ xbc,
+                                                                 const float* __restrict__ w, uint8_t* __restrict__ q,
+                                                                 float* __restrict__ step) {
+    constexpr int kStride = kGatedStride;
+    const int t = blockIdx.y, i = blockIdx.x * kMNormGroup + threadIdx.x, lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    const float v = ldf(xbc, static_cast<size_t>(t) * kMConv + i) * silu(ldf(zx, static_cast<size_t>(t) * kMInProj + i));
+    __shared__ float red[16];
+    __shared__ float gm[16];
+    float ss = warp_sum(v * v);
+    if (lane == 0) red[wp] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float r = threadIdx.x < 16 ? red[threadIdx.x] : 0.0f;
+        r = warp_sum(r);
+        if (threadIdx.x == 0) red[0] = rsqrtf(r / kMNormGroup + kEps);
+    }
+    __syncthreads();
+    const float o = __half2float(__float2half_rn(v * red[0] * w[i]));
+    float m = fabsf(o);
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, d));
+    if (lane == 0) gm[wp] = m;
+    __syncthreads();
+    m = fmaxf(gm[wp], gm[wp ^ 1]);
+    if ((threadIdx.x & 63) == 0) step[static_cast<size_t>(t) * kStride + (i >> 6)] = m / 127.0f;
+    const uint32_t b = code8(o, m > 0.0f ? 127.0f / m : 0.0f);
+    const uint32_t b1 = __shfl_down_sync(0xffffffffu, b, 1), b2 = __shfl_down_sync(0xffffffffu, b, 2),
+                   b3 = __shfl_down_sync(0xffffffffu, b, 3);
+    if ((lane & 3) == 0)
+        *reinterpret_cast<uint32_t*>(q + static_cast<size_t>(t) * kMInner + i) = b | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+#endif
 
 __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile(
@@ -915,6 +1008,53 @@ __global__ void __launch_bounds__(224) combine_rows_kernel(float* __restrict__ x
         xr[i] = v;
     }
 }
+
+#ifndef CASCADE3_N1X
+// combine_rows_kernel on outputs in whole numbers with a step per 16: a thread takes 16 of a row's outputs, one 16-byte
+// load an expert.
+__global__ void __launch_bounds__(192) combine_rows_i8_kernel(float* __restrict__ x, const int* __restrict__ inv,
+                                                              const float* __restrict__ wts, const int8_t* __restrict__ out,
+                                                              const __half* __restrict__ sy, int c0, int c1) {
+    const int t = blockIdx.x, i = threadIdx.x;
+    if (i >= kHidden / 16) return;
+    int cs[kTopK];
+    float ws[kTopK];
+    bool any = false;
+#pragma unroll
+    for (int k = 0; k < kTopK; ++k) {
+        const int c = inv[t * kTopK + k];
+        cs[k] = c >= c0 && c < c1 ? c - c0 : -1;
+        ws[k] = wts[t * kTopK + k];
+        any |= cs[k] >= 0;
+    }
+    if (!any) return;
+    uint4 q[kTopK];
+#pragma unroll
+    for (int k = 0; k < kTopK; ++k)   // all loads first
+        if (cs[k] >= 0) {
+            q[k] = reinterpret_cast<const uint4*>(out + static_cast<size_t>(cs[k]) * kHidden)[i];
+            ws[k] *= __half2float(sy[static_cast<size_t>(cs[k]) * (kHidden / 16) + i]);
+        }
+    float acc[4][4] = {};
+#pragma unroll
+    for (int k = 0; k < kTopK; ++k)
+        if (cs[k] >= 0) {
+            const uint32_t w[4] = {q[k].x, q[k].y, q[k].z, q[k].w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int b = 0; b < 4; ++b)
+                    acc[j][b] = fmaf(ws[k], static_cast<float>(static_cast<signed char>(w[j] >> (8 * b))), acc[j][b]);
+        }
+    float4* const xr = reinterpret_cast<float4*>(x + static_cast<size_t>(t) * kHidden) + 4 * i;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float4 v = xr[j];
+        v.x += acc[j][0], v.y += acc[j][1], v.z += acc[j][2], v.w += acc[j][3];
+        xr[j] = v;
+    }
+}
+#endif
 
 __global__ void __launch_bounds__(256) moe_job_rows_kernel(const int* __restrict__ ids, const float* __restrict__ wts,
                                                            int n, const int16_t* __restrict__ gpu_slot,
@@ -1624,8 +1764,11 @@ void mamba_scan_rows(const MambaW& w, const float* zx, float* xbc, int n, float*
     mamba_scan_rows_dt(w, zx + kMInner + kMConv, kMInProj, xbc, n, ssm_state, s);
 }
 
+void gated_norm_rows(const MambaW& w, const __half* zx, const __half* xbc, int n, __half* y16, cudaStream_t s) {
+    if (n > 0) gated_norm_rows_kernel<__half, __half, __half><<<dim3(kMGroups, n), kMNormGroup, 0, s>>>(zx, xbc, w.norm_w, y16);
+}
 void gated_norm_rows(const MambaW& w, const float* zx, const float* xbc, int n, __half* y16, cudaStream_t s) {
-    if (n > 0) gated_norm_rows_kernel<__half><<<dim3(kMGroups, n), kMNormGroup, 0, s>>>(zx, xbc, w.norm_w, y16);
+    if (n > 0) gated_norm_rows_kernel<float, float, __half><<<dim3(kMGroups, n), kMNormGroup, 0, s>>>(zx, xbc, w.norm_w, y16);
 }
 
 void gated_norm_rows_q8(const MambaW& w, const float* zx, const float* xbc, int n, uint8_t* q, float* sx, cudaStream_t s) {
@@ -1638,7 +1781,7 @@ void gated_norm_rows_q8(const MambaW& w, const __half* zx, const __half* xbc, in
     if (n > 0) gated_norm_rows_q8_kernel<__half, __half><<<dim3(kMGroups, n), kMNormGroup, 0, s>>>(zx, xbc, w.norm_w, q, sx);
 }
 void gated_norm_rows_f32(const MambaW& w, const float* zx, const float* xbc, int n, float* y32, cudaStream_t s) {
-    if (n > 0) gated_norm_rows_kernel<float><<<dim3(kMGroups, n), kMNormGroup, 0, s>>>(zx, xbc, w.norm_w, y32);
+    if (n > 0) gated_norm_rows_kernel<float, float, float><<<dim3(kMGroups, n), kMNormGroup, 0, s>>>(zx, xbc, w.norm_w, y32);
 }
 
 void router_rows(const uint16_t* w, const float* xn, int n, float* logits, cudaStream_t s) {
@@ -1695,6 +1838,21 @@ void gated_norm_rows_n4(const MambaW& w, const __half* zx, const __half* xbc, in
 }
 #endif
 
+#ifndef CASCADE3_N1X
+void rmsnorm_rows_i8(const float* x, const float* w, int n, const I8Rows& out, float* inv, cudaStream_t s) {
+    if (n > 0)
+        rmsnorm_i8_kernel<<<(n + kNormWarps - 1) / kNormWarps, kNormWarps * 32, 0, s>>>(x, w, n, out.q, out.m, inv, i8_most(false));
+}
+template <class T, class Y>
+void gated_norm_rows_i8(const MambaW& w, const T* zx, const Y* xbc, int n, const I8Rows& out, cudaStream_t s) {
+    if (n <= 0) return;
+    gated_norm_rows_i8_kernel<T, Y><<<dim3(kMGroups, n), kMNormGroup, 0, s>>>(zx, xbc, w.norm_w, out.q, reinterpret_cast<float*>(out.m));
+    gemm_i8_finish_steps(out, n, kMInner, s);
+}
+template void gated_norm_rows_i8(const MambaW&, const float*, const float*, int, const I8Rows&, cudaStream_t);
+template void gated_norm_rows_i8(const MambaW&, const __half*, const float*, int, const I8Rows&, cudaStream_t);
+template void gated_norm_rows_i8(const MambaW&, const __half*, const __half*, int, const I8Rows&, cudaStream_t);
+#endif
 void rmsnorm_rows_q8w(const float* x, const float* w, int n, uint8_t* q, float* sx, float* inv, cudaStream_t s) {
     if (n > 0) rmsnorm_q8w_kernel<<<(n + kNormWarps - 1) / kNormWarps, kNormWarps * 32, 0, s>>>(x, w, n, q, sx, inv);
 }
@@ -1713,5 +1871,10 @@ void combine_rows(float* x, const int* inv, const float* wts, int n, const float
 void combine_rows(float* x, const int* inv, const float* wts, int n, const __half* out, int c0, int c1, cudaStream_t s) {
     if (n > 0 && c1 > c0) combine_rows_kernel<__half><<<n, 224, 0, s>>>(x, inv, wts, out, c0, c1);
 }
+#ifndef CASCADE3_N1X
+void combine_rows_i8(float* x, const int* inv, const float* wts, int n, const int8_t* out, const __half* sy, int c0, int c1, cudaStream_t s) {
+    if (n > 0) combine_rows_i8_kernel<<<n, 192, 0, s>>>(x, inv, wts, out, sy, c0, c1);
+}
+#endif
 
 }  // namespace fp4::nh

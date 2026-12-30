@@ -49,6 +49,7 @@ struct R8 {
     const uint8_t* scl = nullptr;   // r8_scl_bytes(n, k) bytes
     float gscale = 0.0f;
     int n = 0, k = 0;
+    const uint8_t* top = nullptr;   // laptop: the largest scale of each row, for the form in whole numbers (gemm_i8.h)
 };
 
 inline constexpr uint64_t kExpertUpBytes = r8_bytes(kInter, kHidden);     // 2,806,272

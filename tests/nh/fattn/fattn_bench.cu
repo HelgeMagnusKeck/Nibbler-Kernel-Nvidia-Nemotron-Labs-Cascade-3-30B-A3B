@@ -114,7 +114,8 @@ double peak_tflops(Timer& tm, float* sink) {
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // every line out at once, also when a time limit stops the run
-    const bool e4 = argc > 1 && std::string_view(argv[1]) == "e4";   // the N1X's cheaper form against pv16
+    const bool drift = argc > 1 && std::string_view(argv[1]) == "drift";   // e4 with a barrier a tile against e4 without
+    const bool e4 = drift || (argc > 1 && std::string_view(argv[1]) == "e4");   // the 8-bit form against pv16
     const bool k8 = e4 || (argc > 1 && std::string_view(argv[1]) == "k8");
     const int only_n = argc > 2 ? std::atoi(argv[2]) : 0, only_p0 = argc > 3 ? std::atoi(argv[3]) : -1;
     cudaDeviceProp prop{};
@@ -134,13 +135,11 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&k8c, static_cast<size_t>(kMaxCtx) * kKV));
     CK(cudaMalloc(&k8s, static_cast<size_t>(kMaxCtx) * 8));
     fill8_kernel<<<1024, 256>>>(k8c, static_cast<size_t>(kMaxCtx) * kKV, k8s, static_cast<size_t>(kMaxCtx) * 4);
-#ifdef CASCADE3_N1X
     uint8_t* v4;
     float* v4s;
     CK(cudaMalloc(&v4, fp4::nh::v4_bytes(kMaxCtx)));
     CK(cudaMalloc(&v4s, fp4::nh::v4_scales(kMaxCtx) * 4));
     fp4::nh::v4_decode_rows(k8c, k8s, 0, kMaxCtx, v4, v4s, nullptr);
-#endif
     if (scratch_bytes) CK(cudaMalloc(&scratch, scratch_bytes));
     fill_kernel<<<1024, 256>>>(qkv, static_cast<size_t>(kMaxN) * kLdq, 1);
     fill_kernel<<<1024, 256>>>(kc, static_cast<size_t>(kMaxCtx) * kKV, 2);
@@ -164,8 +163,8 @@ int main(int argc, char** argv) {
     }
 
     if (k8)
-        std::printf("%6s %7s %12s %8s %12s %8s %9s\n", "n", "p0", "pv16 ms", "TFLOPS", e4 ? "e4 ms" : "k8 ms", "TFLOPS",
-                    e4 ? "e4/pv16" : "k8/pv16");
+        std::printf("%6s %7s %12s %8s %12s %8s %9s\n", "n", "p0", drift ? "barrier ms" : "pv16 ms", "TFLOPS", e4 ? "e4 ms" : "k8 ms", "TFLOPS",
+                    drift ? "faster by" : e4 ? "e4/pv16" : "k8/pv16");
     else
         std::printf("%6s %7s %12s %8s %12s %8s %9s\n", "n", "p0", "f32 ms", "TFLOPS", "pv16 ms", "TFLOPS", "pv16/f32");
     for (int n : {512, 2048, 8192}) {
@@ -174,10 +173,8 @@ int main(int argc, char** argv) {
             if (only_p0 >= 0 && p0 != only_p0) continue;
             const double flop = 4.0 * 128 * 32 * (static_cast<double>(n) * p0 + 0.5 * n * (n + 1.0));
             auto run = [&](bool pv16) {   // with k8: false = pv16, true = k8
-#ifdef CASCADE3_N1X
-                if (e4 && pv16)
-                    return fp4::nh::attn_prefill_e4(qkv, kLdq, k8c, k8s, v4, v4s, p0, n, out, kLdo, scratch, nullptr);
-#endif
+                if (drift || (e4 && pv16))
+                    return fp4::nh::attn_prefill_e4(qkv, kLdq, k8c, k8s, v4, v4s, p0, n, out, kLdo, scratch, nullptr, pv16);
                 if (k8 && pv16)
                     fp4::nh::attn_prefill_k8(qkv, kLdq, k8c, k8s, vc, p0, n, out, kLdo, scratch, nullptr);
                 else if (pv16 || k8)

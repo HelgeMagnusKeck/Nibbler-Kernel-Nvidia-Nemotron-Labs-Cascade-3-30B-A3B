@@ -38,8 +38,10 @@ struct ModelOptions {
     float prefill_stream_frac = -1;        // prompt path: such chunks' streamed share of cold experts (<0: by size)
     bool prompt_f16_sums = true;           // prompt path: matrix products summed per 64 inputs in f16 (prefill_run.h)
     bool prompt_f8 = kPromptF8;            // prompt path: the products in the FP8 form (prefill_run.h Sizes::f8)
+    bool prompt_i8 = kPromptI8;            // prompt path, laptop, with prompt_f8: in 8-bit whole numbers instead (Sizes::i8)
+    int prompt_exact = kPromptI8 ? 64 | 128 : 0;   // its parts computed exactly all the same (Sizes::kExactOutputs)
     bool prompt_moe4 = false;              // prompt path, N1X: the MoE products' X as plain NVFP4 (Sizes::moe4)
-    bool prompt_attn4 = false;             // prompt path, N1X with kv8: attention in 8 bits (Sizes::attn4)
+    bool prompt_attn4 = kPromptI8;         // prompt path with kv8: attention in 8 bits (Sizes::attn4; the N1X: plan.cpp)
     bool prompt_pv16 = true;               // prompt path: attention sums P V in FP16 (prefill_run.h Sizes::pv16)
     bool prompt_k8 = true;                 // prompt path with kv8 and pv16: attention's Q K in int32 on the K codes
                                            // (prefill_run.h Sizes::k8)
