@@ -31,6 +31,98 @@ which:
 | Arm (Windows, Linux) | the RTX Spark N1X and the DGX Spark's GB10: compute capability 12.1, 48 SMs, memory shared with the processor | the whole model on the GPU |
 | x64 (Windows, Linux) | GeForce RTX 40 GPUs with 8 GB, made and tuned on an RTX 4070 Laptop GPU: compute capability 8.9, beside a processor with AVX2 and AVX-VNNI (Intel Core of the 12th generation or newer, AMD Zen 5) | the GPU holds the dense layers and the experts used most; the processor's cores compute the others, or they are streamed to the GPU while a long prompt is read |
 
+## Features
+
+**Fast**
+
+- **Drafts, checked in the same step.** They come from the prompt, from the client's `prediction` and, if you like, from a
+  small second model, the DFlash 2 drafter. While a reply repeats a longer text, a step checks up to 128 tokens on the RTX
+  Spark and up to 256 on the RTX 4070 laptop.
+- **Prompts at up to 19,800 tokens per second** on the RTX Spark, in number formats made for reading.
+- **Up to 8 requests at once** on the RTX Spark. A laptop with an 8 GB GPU takes one, and others wait.
+- **A model of 20.9 GB on a GPU with 8.** The GPU holds the experts used most and changes them while it writes; the
+  processor's cores compute the others.
+- **A cache for conversations.** An agent sends its whole conversation with every request; only what is new is read.
+
+**Made for coding agents**
+
+- **Up to 262,144 tokens of context.** That is the standard on the RTX Spark; on an 8 GB GPU it is 65,536.
+- **Thinking** on or off. The levels low, high and xhigh are the same prompt: the model knows only on and off.
+- **Tool calls,** and replies held to a JSON schema.
+- **Text only.** The model reads no pictures.
+
+The server adds the rest: the OpenAI and Anthropic APIs, the dashboard and the installer.
+
+## Speed
+
+Tokens per second on a laptop with the RTX Spark, with 8 slots and `prompt-4bit`:
+
+```
+Reading a prompt     (█ = 400 tok/s)
+  8K tokens    █████████████████████████████████████████████████ 19,799
+  64K tokens   █████████████████████████████████████ 14,896
+  128K tokens  ████████████████████████████ 11,131
+
+Writing, one request     (█ = 20 tok/s; ▒ = spread over C++ / C# / JS)
+  New code                ███████▒ 138-151
+  Editing a file          ██████████████▒▒▒ 282-347
+  Rewriting a whole file  ██████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 194-841
+  Prose, mean of 6 tests  ███████ 147
+
+Several requests at once, all together     (█ = 10 tok/s)
+  2 requests  ███████████████████ 189
+  4 requests  ████████████████████████ 242
+  8 requests  █████████████████████████████ 292
+```
+
+And on a laptop with an RTX 4070 and 8 GB, with the standard options. Its tests are other ones, so compare the two only
+roughly:
+
+```
+Reading a prompt     (█ = 100 tok/s)
+  8K tokens   ██████████████████████████████████████████████ 4,597
+  60K tokens  ██████████████████████████████████████ 3,785
+
+Writing new code     (█ = 2 tok/s)
+  Magnitude  █████████████ 25.3
+  llama.cpp  ███████████████████▒▒▒▒▒▒▒ 38-52   over its writing tests
+  Nibbler    █████████████████████████████████████████████████ 98
+
+Rewriting a file     (█ = 10 tok/s)
+  Magnitude  ███ 32.1   a shorter file
+  Nibbler    ███████████████████████████████████████████████████ 506
+```
+
+Files are rewritten so fast because most of the reply is copied from the prompt. [BENCHMARKS.md](BENCHMARKS.md) has every
+test, the settings and the versions of the other two. There are no figures for a DGX Spark, and none for Linux.
+
+## Quality
+
+The routed experts, the largest part of the model, are used in the 4 bits of the model's files. The other layers have 16
+bits there. The kernel brings most of them to 4 bits while it loads, and this is where it gives up exactness for speed and
+memory.
+
+How far is the result from the published model in 16 bits? The mean KL divergence says how much the probabilities of the
+next token differ, here over 2,397 positions of text:
+
+```
+Distance from the published model, lower is closer     (█ = 0.005)
+  This kernel, all layers in 4 bits                         ████████████████████████████████████ 0.182
+  If the output products of Mamba and attention had 8 bits  ███████████████████ 0.095
+  If all layers but the experts had 8 bits                  ████ 0.021
+```
+
+- **This is a clear distance.** The most likely next token is the published model's at 83.5 % of the positions.
+- **Nearly all of it comes from rounding the layers beside the experts to 4 bits.** The two lower rows show what 8 bits
+  would bring there. They were computed with a reference program; the kernel has no such form.
+- **The computation itself adds nearly nothing.** Against the reference program with the same 4-bit weights, the distance is
+  0.0013 or less.
+- **`prompt-4bit`,** which the speeds of the RTX Spark were measured with, reads prompts less exactly. It is off unless you
+  choose it, and marked `[changes replies]` in `--help`.
+- **Drafts do not change what the model writes,** with two exceptions. In the widest steps, for a reply that repeats a long
+  text, two equally likely tokens can change places. On an 8 GB GPU the experts move while a reply is written, and the GPU
+  and the processor round differently. With a temperature the reply is drawn from the same probabilities.
+
 ## Build
 
 The kernel is built in a work tree of the server, which fetches it into `kernels/cascade3`:
@@ -58,22 +150,6 @@ seconds. On the N1X the model takes 20.3 GB of the GPU's memory with the standar
 tokens included, and 1.1 GB of the computer's. On an 8 GB GPU it takes what is free, at most what its experts fill, and
 keeps the rest of the experts in the computer's memory. `nibbler --model <folder> --plan` says what a start would take
 on this computer; `nibbler --help` lists the options.
-
-## What it can do
-
-Chat with and without thinking (the levels low, high and xhigh are the same prompt: the model knows on and off); tool
-calls; up to 262,144 tokens of context; up to 8 requests at once on the N1X, one on a laptop with an 8 GB GPU, where
-others wait; a cache that lets conversations go on where they stopped; drafts from the prompt, from the client's
-`prediction` and from the drafter. It reads no pictures.
-
-Drafts do not change what the model writes, with two exceptions. In the widest steps, for a reply that repeats a long
-text, two equally likely tokens can change places. On an 8 GB GPU the experts move while a reply is written, and the GPU
-and the processor round differently. With a temperature the reply is drawn from the same probabilities. The option
-marked `[changes replies]` in `--help` gives exactness up for speed.
-
-It writes new code at 138 to 151 tokens per second, copies files at up to 841, and reads prompts of up to 64K tokens at
-14,900 to 19,800, on an RTX Spark N1X. A laptop with an RTX 4070 and 8 GB writes new code at 98, copies files at 506 and
-reads a prompt of 8K tokens at 4,600: [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Read on
 
