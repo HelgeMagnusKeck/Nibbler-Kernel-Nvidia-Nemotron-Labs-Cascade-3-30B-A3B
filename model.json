@@ -1,0 +1,50 @@
+{
+  "format": 1,
+  "kernel": "cascade3",
+  "title": "Nemotron Cascade-3",
+  "about": "NVIDIA's fast model of 30 billion weights for text, code and tools. It also runs on a laptop with an RTX 4070 and 8 GB.",
+  "license": {"name": "OpenMDW 1.1", "url": "https://openmdw.ai/license/1-1/"},
+  "gpus": ["nvidia:12.1", "nvidia:8.9"],
+  "platforms": ["win-arm64", "win-x64", "linux-arm64", "linux-x64"],
+  "memory": {"gpu_gib": 20, "ram_gib": 1},
+  "memory_on": {
+    "nvidia:8.9": {"gpu_gib": 6, "ram_gib": 13}
+  },
+  "options": {},
+  "parts": [
+    {
+      "name": "model",
+      "title": "The model",
+      "about": "Xylolabs' checkpoint in NVFP4.",
+      "folder": "cascade-3",
+      "required": true,
+      "option": "",
+      "file": "",
+      "files": [
+        {"name": "config.json", "size": 9849, "sha256": "97027588a5b820804ac6868dc0997f38233df89db97d995b9ee88c9af0460085", "repo": "Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4", "commit": "3775a5601245018a9ee6c21625c84a9e63d8aadc", "path": "config.json"},
+        {"name": "tokenizer.json", "size": 17078326, "sha256": "3e2ca77237bf38244493a2cc8259ee308923fe008459f886178a523b981f66f8", "repo": "Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4", "commit": "3775a5601245018a9ee6c21625c84a9e63d8aadc", "path": "tokenizer.json"},
+        {"name": "model.safetensors.index.json", "size": 2377636, "sha256": "93ad11282954aca87a246a28276a9a552452b23d247c1b8eb88762f13ce0d609", "repo": "Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4", "commit": "3775a5601245018a9ee6c21625c84a9e63d8aadc", "path": "model.safetensors.index.json"},
+        {"name": "model-00001-of-00005.safetensors", "size": 4799803840, "sha256": "8b4675d4d441d9208e6d83cbc78d3201b61580b3a350cfa4a6f8c2b6377fa351", "repo": "Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4", "commit": "3775a5601245018a9ee6c21625c84a9e63d8aadc", "path": "model-00001-of-00005.safetensors"},
+        {"name": "model-00002-of-00005.safetensors", "size": 4799025240, "sha256": "9bb27a746226b96194f984aef66ce96994b7238f37f7a321ab7e4d374e35d4bf", "repo": "Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4", "commit": "3775a5601245018a9ee6c21625c84a9e63d8aadc", "path": "model-00002-of-00005.safetensors"},
+        {"name": "model-00003-of-00005.safetensors", "size": 4799025408, "sha256": "60bbd08d28b0a579ac7a167ece4ba63eb911aad83f6254d6e63346f962510fea", "repo": "Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4", "commit": "3775a5601245018a9ee6c21625c84a9e63d8aadc", "path": "model-00003-of-00005.safetensors"},
+        {"name": "model-00004-of-00005.safetensors", "size": 4799728768, "sha256": "f1fd5e4c25a13f4ffcd8f86db5cbcb873b623b9f2e9710d7a4f4e0a95f39b190", "repo": "Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4", "commit": "3775a5601245018a9ee6c21625c84a9e63d8aadc", "path": "model-00004-of-00005.safetensors"},
+        {"name": "model-00005-of-00005.safetensors", "size": 1735009416, "sha256": "9b3595d5ffa274cab7812f92ea63d51e7be288de2df2a21bbb977147fd7d99f7", "repo": "Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4", "commit": "3775a5601245018a9ee6c21625c84a9e63d8aadc", "path": "model-00005-of-00005.safetensors"}
+      ]
+    },
+    {
+      "name": "drafter",
+      "title": "The drafter",
+      "about": "A small model that guesses the next words: new code is written about 14 % faster on an RTX Spark. On an RTX 4070 thinking gets faster, but rewriting a file slower.",
+      "folder": "cascade-3-dflash2",
+      "required": false,
+      "option": "drafter",
+      "file": "",
+      "files": [
+        {"name": "config.json", "size": 1231, "sha256": "8026a26f71e02c5d557633bb08c6000d0ddc7d896db11f409dd57654e50e9d60", "repo": "latencylabs/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2", "commit": "4063803b21fb5099d93a05879096a7c38d7fc873", "path": "config.json"},
+        {"name": "LICENSE", "size": 2619, "sha256": "dd6b7d50e7d7f8ce3fb28487011c6a324d812e0315ed7c6f34f2a9048932b3bf", "repo": "latencylabs/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2", "commit": "4063803b21fb5099d93a05879096a7c38d7fc873", "path": "LICENSE"},
+        {"name": "NOTICE", "size": 816, "sha256": "b03e21c200da715c7a421296d5689485cac097b9bab3ea1ec2dc8758fc284ca8", "repo": "latencylabs/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2", "commit": "4063803b21fb5099d93a05879096a7c38d7fc873", "path": "NOTICE"},
+        {"name": "model.safetensors", "size": 822980656, "sha256": "9621d94af3db2a09465c1437717e2d0e385c6e6f5da755207b2529cb50baa419", "repo": "latencylabs/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2", "commit": "4063803b21fb5099d93a05879096a7c38d7fc873", "path": "model.safetensors"}
+      ]
+    }
+  ]
+}

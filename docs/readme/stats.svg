@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="550" viewBox="0 0 1120 550" role="img" aria-label="Nibbler kernel for Nemotron Cascade-3: Cascade-3 NVFP4 NVIDIA's Nemotron 30B A3B; RTX Spark N1X laptops, Windows on Arm; DGX Spark GB10, Linux (DGX OS); RTX 4070 8 GB laptops with an Intel or AMD CPU. Speeds: 841 tok/s rewriting a C++ file (C# 325, JavaScript 194); 347 tok/s editing a file like an agent (C++, C# and JavaScript: 282-347); 151 tok/s writing new code, one request (138-151 in the three languages); 292 tok/s 8 requests at once, in total (242 with 4, 189 with 2); 19,799 tok/s prefill of an 8K prompt (14,896 at 64K, 11,131 at 128K); 243 tok/s mean speed of 15 writing tests (prose: 147, mean of 6). nvidia/Nemotron-Labs-Cascade-3-30B-A3B: 0.182 KL vs BF16, nats (same top token 83.5 %); 256K context (20.3 GB of GPU memory)">
+<rect width="1120" height="550" rx="14" fill="#111111"/>
+<g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif">
+<rect x="24.5" y="24.5" width="255.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="24.0" y="36.0" width="3" height="77.0" fill="#9c9c9c"/>
+<text x="44.0" y="70.0" font-size="30" font-weight="600" fill="#efefef">Cascade-3<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="7">NVFP4</tspan></text>
+<text x="44.0" y="95.0" font-size="14" fill="#efefef">NVIDIA's Nemotron 30B A3B</text>
+<text x="44.0" y="113.0" font-size="12" fill="#9c9c9c">Mamba, attention and 4-bit experts</text>
+<rect x="296.5" y="24.5" width="255.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="296.0" y="36.0" width="3" height="77.0" fill="#9c9c9c"/>
+<text x="316.0" y="70.0" font-size="30" font-weight="600" fill="#efefef">RTX Spark</text>
+<text x="316.0" y="95.0" font-size="14" fill="#efefef">N1X laptops, Windows on Arm</text>
+<text x="316.0" y="113.0" font-size="12" fill="#9c9c9c">where the figures here are from</text>
+<rect x="568.5" y="24.5" width="255.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="568.0" y="36.0" width="3" height="77.0" fill="#9c9c9c"/>
+<text x="588.0" y="70.0" font-size="30" font-weight="600" fill="#efefef">DGX Spark</text>
+<text x="588.0" y="95.0" font-size="14" fill="#efefef">GB10, Linux (DGX OS)</text>
+<text x="588.0" y="113.0" font-size="12" fill="#9c9c9c">the same chip, not measured by us</text>
+<rect x="840.5" y="24.5" width="255.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="840.0" y="36.0" width="3" height="77.0" fill="#9c9c9c"/>
+<text x="860.0" y="70.0" font-size="30" font-weight="600" fill="#efefef">RTX 4070<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="7">8 GB</tspan></text>
+<text x="860.0" y="95.0" font-size="14" fill="#efefef">laptops with an Intel or AMD CPU</text>
+<text x="860.0" y="113.0" font-size="12" fill="#9c9c9c">its figures: the next picture</text>
+<rect x="24.5" y="141.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="24.0" y="153.0" width="3" height="102.0" fill="#338ced"/>
+<text x="46.0" y="201.0" font-size="44" font-weight="600" fill="#efefef">841<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="46.0" y="231.0" font-size="15" fill="#efefef">rewriting a C++ file</text>
+<text x="46.0" y="254.0" font-size="13" fill="#9c9c9c">C# 325, JavaScript 194</text>
+<rect x="387.2" y="141.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="386.7" y="153.0" width="3" height="102.0" fill="#338ced"/>
+<text x="408.7" y="201.0" font-size="44" font-weight="600" fill="#efefef">347<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="408.7" y="231.0" font-size="15" fill="#efefef">editing a file like an agent</text>
+<text x="408.7" y="254.0" font-size="13" fill="#9c9c9c">C++, C# and JavaScript: 282-347</text>
+<rect x="749.8" y="141.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="749.3" y="153.0" width="3" height="102.0" fill="#338ced"/>
+<text x="771.3" y="201.0" font-size="44" font-weight="600" fill="#efefef">151<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="771.3" y="231.0" font-size="15" fill="#efefef">writing new code, one request</text>
+<text x="771.3" y="254.0" font-size="13" fill="#9c9c9c">138-151 in the three languages</text>
+<rect x="24.5" y="283.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="24.0" y="295.0" width="3" height="102.0" fill="#338ced"/>
+<text x="46.0" y="343.0" font-size="44" font-weight="600" fill="#efefef">292<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="46.0" y="373.0" font-size="15" fill="#efefef">8 requests at once, in total</text>
+<text x="46.0" y="396.0" font-size="13" fill="#9c9c9c">242 with 4, 189 with 2</text>
+<rect x="387.2" y="283.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="386.7" y="295.0" width="3" height="102.0" fill="#e76624"/>
+<text x="408.7" y="343.0" font-size="44" font-weight="600" fill="#efefef">19,799<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="408.7" y="373.0" font-size="15" fill="#efefef">prefill of an 8K prompt</text>
+<text x="408.7" y="396.0" font-size="13" fill="#9c9c9c">14,896 at 64K, 11,131 at 128K</text>
+<rect x="749.8" y="283.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="749.3" y="295.0" width="3" height="102.0" fill="#338ced"/>
+<text x="771.3" y="343.0" font-size="44" font-weight="600" fill="#efefef">243<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="771.3" y="373.0" font-size="15" fill="#efefef">mean speed of 15 writing tests</text>
+<text x="771.3" y="396.0" font-size="13" fill="#9c9c9c">prose: 147, mean of 6</text>
+<rect x="24.5" y="425.5" width="671.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="24.0" y="437.0" width="3" height="77.0" fill="#e5b43c"/>
+<text x="46" y="463" font-size="13" font-weight="600" letter-spacing="1.5" fill="#e5b43c">THE MODEL IT RUNS</text>
+<text x="46" y="492" font-size="24" font-weight="600" fill="#efefef">nvidia/Nemotron-Labs-Cascade-3-30B-A3B</text>
+<text x="46" y="515" font-size="13" fill="#9c9c9c">OpenMDW 1.1 license · measured on the Surface Laptop Ultra</text>
+<rect x="712.5" y="425.5" width="183.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="712.0" y="437.0" width="3" height="77.0" fill="#9c9c9c"/>
+<text x="732" y="473" font-size="34" font-weight="600" fill="#efefef">0.182</text>
+<text x="732" y="497" font-size="14" fill="#efefef">KL vs BF16, nats</text>
+<text x="732" y="515" font-size="12" fill="#9c9c9c">same top token 83.5 %</text>
+<rect x="912.5" y="425.5" width="183.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="912.0" y="437.0" width="3" height="77.0" fill="#9c9c9c"/>
+<text x="932" y="473" font-size="34" font-weight="600" fill="#efefef">256K</text>
+<text x="932" y="497" font-size="14" fill="#efefef">context</text>
+<text x="932" y="515" font-size="12" fill="#9c9c9c">20.3 GB of GPU memory</text>
+</g>
+</svg>
