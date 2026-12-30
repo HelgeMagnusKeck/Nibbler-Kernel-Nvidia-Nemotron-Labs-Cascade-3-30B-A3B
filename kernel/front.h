@@ -28,6 +28,7 @@ struct CascadePrompt final : nibbler::Prompt {
     bool strange_calls_are_text = false; // a call to a function nobody offered is text
     std::shared_ptr<const fp4::chat::CallNames> names;   // the names the forced call may have; null: it is in the opening
     std::vector<int32_t> prediction;     // the client's `prediction`, which the reply may copy from: only for the speed
+    std::vector<int32_t> unnumbered;     // the prompt's files without their line numbers, -1 between two: likewise
 };
 
 class CascadeFront final : public nibbler::Front {
@@ -48,6 +49,7 @@ public:
 private:
     CascadeFront() = default;
     nibbler::Result<std::unique_ptr<nibbler::Prompt>> plain(std::vector<int32_t> tokens) const;
+    void add_unnumbered(CascadePrompt& p) const;
     const fp4::chat::TokenIndex& index() const;
 
     fp4::text::Tokenizer tokenizer_;

@@ -4,6 +4,7 @@
 #include <deque>
 
 #include "chat/parser.h"
+#include "text/line_numbers.h"
 
 namespace cascade3 {
 
@@ -164,7 +165,17 @@ Result<std::unique_ptr<Prompt>> CascadeFront::chat(std::string_view request, con
     }
     p->ids = p->tokens;
     if (const std::string s = prediction_of(p->document.root()); !s.empty()) tokenizer_.encode(s, p->prediction);
+    add_unnumbered(*p);
     return p;
+}
+
+void CascadeFront::add_unnumbered(CascadePrompt& p) const {
+    std::string shown;
+    tokenizer_.decode(p.tokens, shown);
+    for (const std::string& file : text::without_line_numbers(shown)) {
+        if (!p.unnumbered.empty()) p.unnumbered.push_back(-1);
+        tokenizer_.encode(file, p.unnumbered);
+    }
 }
 
 Result<std::unique_ptr<Prompt>> CascadeFront::plain(std::vector<int32_t> tokens) const {
@@ -175,6 +186,7 @@ Result<std::unique_ptr<Prompt>> CascadeFront::plain(std::vector<int32_t> tokens)
     auto p = std::make_unique<CascadePrompt>();
     p->tokens = std::move(tokens);
     p->ids = p->tokens;
+    add_unnumbered(*p);
     return p;
 }
 

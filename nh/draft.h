@@ -59,6 +59,12 @@ struct StepCost {
 };
 inline constexpr StepCost kStepCost;
 
+// What drafts are copied from besides the text so far. Both may be empty.
+struct Sources {
+    std::span<const int32_t> expected;     // what the client expects to be written
+    std::span<const int32_t> unnumbered;   // the prompt's files without their line numbers (text/line_numbers.h), -1 between two
+};
+
 // Drafts as copies of earlier text, up to kCopyRows - 1 of them. Of all places where the text's last two or more
 // tokens occurred before, it takes the one with the longest common context; a place just behind the last copy counts
 // 8 tokens more, because a rewrite goes on in its source after a change. The chance that a copy goes on for one more
@@ -70,11 +76,10 @@ inline constexpr StepCost kStepCost;
 // gain, -17 % at worst), one-token matches near the last copy (the longer rewrite +4 %, code without a source -3 %).
 class CopyDrafter {
 public:
-    // How many drafts to check next, written to d (at most room); 0: a plain step pays more. h: the text so far;
-    // expected: what the client expects to be written (may be empty), another source.
-    int draft(std::span<const int32_t> h, std::span<const int32_t> expected, int room, int32_t* d) {
+    // How many drafts to check next, written to d (at most room); 0: a plain step pays more. h: the text so far.
+    int draft(std::span<const int32_t> h, const Sources& more, int room, int32_t* d) {
         float right[kCopyRows];
-        const std::span<const int32_t> from = find(h, expected, room, right);
+        const std::span<const int32_t> from = find(h, more, room, right);
         rate_ = 1.0f;
         int k = 0;
         float best_rate = 1.0f, tokens = 1.0f;
@@ -89,8 +94,8 @@ public:
     }
     // All it has, at most `room`, for a step that several requests share (share_rows): right[i] is the chance that draft
     // i and all before it are right.
-    int propose(std::span<const int32_t> h, std::span<const int32_t> expected, int room, int32_t* d, float* right) {
-        const std::span<const int32_t> from = find(h, expected, room, right);
+    int propose(std::span<const int32_t> h, const Sources& more, int room, int32_t* d, float* right) {
+        const std::span<const int32_t> from = find(h, more, room, right);
         std::copy(from.begin(), from.end(), d);
         return static_cast<int>(from.size());
     }
@@ -100,13 +105,14 @@ public:
         if (kept < drafted) seen_[bucket(place_.score + kept)].miss += 1.0f;
         if (kept > 0) last_text_ = place_.text, last_at_ = place_.at + kept;
     }
-    bool from_expected() const { return place_.text == 1; }
+    bool from_expected() const { return place_.text == kExpected; }
     // The tokens per plain step's time the last draft() expected (1: a plain step).
     float rate() const { return rate_; }
 
 private:
+    enum Text { kSoFar, kExpected, kUnnumbered };
     struct Place {
-        int text = 0;    // 0: the text itself, 1: expected
+        int text = kSoFar;
         int at = 0;      // the first draft's index there
         int score = 0;   // tokens in common before it, and kNear if it is just behind the last copy
     };
@@ -118,29 +124,34 @@ private:
         return score < 4 ? 0 : score < 6 ? 1 : score < 9 ? 2 : score < 16 ? 3 : score < 32 ? 4 : score < 64 ? 5 : score < 128 ? 6 : 7;
     }
     // The copy that starts at the best place, at most `room` tokens of it, and each one's chance to be kept.
-    std::span<const int32_t> find(std::span<const int32_t> h, std::span<const int32_t> expected, int room, float* right) {
+    std::span<const int32_t> find(std::span<const int32_t> h, const Sources& more, int room, float* right) {
         Place best;
-        search(h, h.first(h.empty() ? 0 : h.size() - 1), 0, best);
-        search(h, expected, 1, best);
+        search(h, h.first(h.empty() ? 0 : h.size() - 1), kSoFar, best);
+        search(h, more.unnumbered, kUnnumbered, best);
+        search(h, more.expected, kExpected, best);
         for (auto& s : seen_) s.kept *= kDecay, s.miss *= kDecay;   // every chance counts as time
         place_ = best;
         if (best.score == 0) return {};
-        const std::span<const int32_t> src = best.text == 0 ? h : expected;
-        const int n = std::max(0, std::min({room, kCopyRows - 1, static_cast<int>(src.size()) - best.at}));
+        std::span<const int32_t> src = best.text == kSoFar ? h : best.text == kExpected ? more.expected : more.unnumbered;
+        src = src.subspan(static_cast<size_t>(best.at));
+        src = src.first(static_cast<size_t>(std::max(0, std::min({room, kCopyRows - 1, static_cast<int>(src.size())}))));
+        if (best.text == kUnnumbered) src = src.first(static_cast<size_t>(std::ranges::find(src, -1) - src.begin()));
+        const int n = static_cast<int>(src.size());
         float p[kBuckets], alive = 1.0f;
         for (int b = 0; b < kBuckets; ++b) p[b] = (seen_[b].kept + kWeight[b] * kPrior[b]) / (seen_[b].kept + seen_[b].miss + kWeight[b]);
         for (int i = 0; i < n; ++i) right[i] = alive *= p[bucket(best.score + i)];
-        return src.subspan(static_cast<size_t>(best.at), static_cast<size_t>(n));
+        return src;
     }
-    // One pass from the end; the latest place wins a tie, and `expected` one with the text.
+    // One pass from the end; the latest place wins a tie, and one in a later search. (The numbered file itself has the
+    // same tokens as `unnumbered`, but only to the end of the line.)
     void search(std::span<const int32_t> h, std::span<const int32_t> src, int text, Place& best) const {
         const int nh = static_cast<int>(h.size()), ns = static_cast<int>(src.size());
         if (nh < 2) return;
         const int32_t a = h[nh - 1], b = h[nh - 2];
         const int32_t* s = src.data();
-        int floor = best.score - (text == 1 ? 1 : 0);
-        for (int i = ns - (text == 1 ? 2 : 1); i >= 1; --i) {   // in `expected` at least one token has to follow
-            if (s[i] != a || s[i - 1] != b) continue;
+        int floor = best.score - (text == kSoFar ? 0 : 1);
+        for (int i = ns - (text == kSoFar ? 1 : 2); i >= 1; --i) {   // in the other two at least one token has to follow
+            if (s[i] != a || s[i - 1] != b || (text == kUnnumbered && s[i + 1] < 0)) continue;
             int m = 2;
             while (m < kCap && m <= i && m < nh && s[i - m] == h[nh - 1 - m]) ++m;
             const int ahead = i + 1 - last_at_;

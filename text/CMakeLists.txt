@@ -5,6 +5,7 @@ add_library(cascade3_text STATIC
     bpe.cpp
     tokenizer.h
     split.h
+    line_numbers.h
     unicode_tables.inc
 )
 target_link_libraries(cascade3_text PUBLIC nib_text)
