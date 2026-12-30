@@ -4,8 +4,8 @@
 // and a warp's causal edge is a single key column. A short chunk over a long context splits its keys and combines.
 // It runs at the tensor pipe's FP32-sum rate (fattn_bench prints both); attn_prefill_pv16 sums P V in FP16 instead.
 // attn_prefill_k8 reads K as kv8 codes and sums Q K in int32 (s8 mma m16n8k32, Q split into two int8 parts).
-// attn_prefill_e4 (the N1X, whose tensor cores take a product of any depth at the same rate) has Q in one int8 part and
-// P and V in e4m3: half the tensor instructions.
+// attn_prefill_e4, what a long prompt takes on both machines, has Q in one int8 part and P and V in e4m3: half the
+// tensor instructions.
 #include "nh/fattn/fattn.h"
 
 #include <algorithm>
@@ -519,17 +519,43 @@ __global__ void __launch_bounds__(kThreads, 1) fattn_kernel(const Args a) {
     }
 }
 
-#ifdef CASCADE3_N1X
 // ---- attn_prefill_e4 (fattn.h): half the tensor work ----
-// This chip does the same number of tensor instructions a clock whatever their type (0.25 an SM), so what counts is
-// the depth of a product: Q K as int8 with one part a query vector's group (k32, 4 per 128 pairs instead of 8), P V as
+// The N1X does the same number of tensor instructions a clock whatever their type (0.25 an SM), and the laptop's GPU as
+// many of 32 inputs in 8 bits as of 16 in FP16, so what counts is the depth of a product: Q K as int8 with one part a query vector's group (k32, 4 per 128 pairs instead of 8), P V as
 // e4m3 (k32 again). V comes as tiles of 64 keys written for it (v4_decode_rows): [128 dims][64 keys], a row a run of
 // k, so that ldmatrix gives B fragments as they are.
 
 constexpr int kE4Warps = 12, kE4Threads = kE4Warps * 32;            // prompt rows a CTA: three warps a scheduler
 constexpr int kE4K = kBc * kHeadDim, kE4V = kBc * kHeadDim;          // 8 KB of K codes, 8 KB of V a tile
 constexpr int kE4Stage = kE4K + kE4V + kBc * 4 + 16;                 // then K's scales and the V tile's
-constexpr int kE4Stages = 3, kE4Smem = kE4Stages * kE4Stage;
+// Places for tiles and, where the warps drift, two mbarriers for each behind them all
+template <bool kDrift>
+constexpr int kE4Stages = kDrift ? 5 : 3;
+constexpr int kE4Ahead = 2;   // kDrift: so many tiles before its use a tile is asked for
+template <bool kDrift>
+constexpr int kE4Smem = kE4Stages<kDrift> * (kE4Stage + (kDrift ? 16 : 0));
+
+// mbarriers in shared memory at address b
+__device__ __forceinline__ void bar_init(uint32_t b, uint32_t n) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(b), "r"(n) : "memory");
+}
+__device__ __forceinline__ void bar_arrive(uint32_t b) {
+    asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(b) : "memory");
+}
+// the thread arrives when every copy it has issued is in
+__device__ __forceinline__ void bar_arrive_copies(uint32_t b) {
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(b) : "memory");
+}
+// until the phase of this parity is over, the whole warp at once
+#ifdef CASCADE3_N1X
+#define FP4_BAR_TEST "mbarrier.try_wait"
+#else
+#define FP4_BAR_TEST "mbarrier.test_wait"   // sm_89 has no other
+#endif
+__device__ __forceinline__ void bar_wait(uint32_t b, uint32_t parity) {
+    asm volatile("{\n .reg .pred p, q;\n W_%=:\n " FP4_BAR_TEST ".parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n"
+                 " vote.sync.all.pred q, p, 0xffffffff;\n @!q bra.uni W_%=;\n}" ::"r"(b), "r"(parity) : "memory");
+}
 
 __device__ __forceinline__ void mma32u(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.u8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -596,13 +622,16 @@ struct ArgsE4 {
 
 // The tiles, rows and causal edge of fattn_kernel. O and L are sums of P 2^u: u moves, and the sums with it, only when
 // a tile's largest P (V's scale taken in) would leave the part of e4m3's range where the smaller ones still count,
-// which is seldom, so most tiles add to O in the products themselves. One barrier a tile: it says that tile ti is in
-// and that no warp reads tile ti - 2 any more, whose place takes tile ti + 1.
-// It runs at 63 % of the tensor pipe's rate; memory does not hold it back (2 GB read from DRAM in 142 ms). Slower or no
+// which is seldom, so most tiles add to O in the products themselves.
+// kDrift: a warp waits only for the data of its own tile and, before it asks for the tile kE4Ahead on, for that
+// tile's place, which the slowest warp may still read: the warps can be up to kE4Stages - kE4Ahead tiles apart. Without: one barrier a tile, it
+// says that tile ti is in and that no warp reads tile ti - 2 any more, whose place takes tile ti + 1. The same bits.
+// With the barrier it runs at 63 % of the tensor pipe's rate; memory does not hold it back (2 GB read from DRAM in 142 ms). Slower or no
 // faster (8,192 rows after 122,880, 274 M cycles as it is): two tiles a barrier 273; a barrier between Q K and P V, so
 // that warps do not mix product types (which costs the pipe a third of its rate), 283; P as u8 and V as s8, one product
 // type, 297 to 323; exponentials straight after each score with the last tile's u and a second pass where that u does
 // not fit: 267 on random keys, but 23 to 30 % slower on real text, where it seldom fits.
+template <bool kDrift>
 __global__ void __launch_bounds__(kE4Threads, 1) fattn_e4_kernel(const ArgsE4 ae) {
     const Args& a = ae.a;
     extern __shared__ __align__(128) uint8_t smem[];
@@ -644,9 +673,26 @@ __global__ void __launch_bounds__(kE4Threads, 1) fattn_e4_kernel(const ArgsE4 ae
         } else if (threadIdx.x == kBc) {
             cp_async4(ss + kBc * 4, ae.v4s + ti * 2 + g, true);
         }
-        cp_commit();
+        if constexpr (!kDrift) cp_commit();
     };
-    load_tile(t_beg, 0);
+    // kDrift: tile ti's barriers "it is in" and, 8 bytes on, "every warp is through with it"; their phases count the ring's rounds
+    constexpr int kSt = kE4Stages<kDrift>;
+    auto bar = [&](int ti) { return sbase + kSt * kE4Stage + (ti - t_beg) % kSt * 16; };
+    auto ask = [&](int ti) {
+        if (ti >= t_end) return;
+        const int i = ti - t_beg;
+        if (i >= kSt) bar_wait(bar(ti) + 8, (i / kSt - 1) & 1);
+        load_tile(ti, i % kSt);
+        bar_arrive_copies(bar(ti));
+    };
+    if constexpr (kDrift) {
+        if (threadIdx.x < kSt) bar_init(bar(t_beg + threadIdx.x), kE4Threads), bar_init(bar(t_beg + threadIdx.x) + 8, kE4Warps);
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < kE4Ahead; ++i) ask(t_beg + i);
+    } else {
+        load_tile(t_beg, 0);
+    }
 
     // Q as int8 A fragments (k-step kd: dims 32 kd ..); per row its scale (times log2(e) / sqrt(128): scores go
     // straight into exp2) and, for K's two groups of dims, -128 times the sum of its codes, which takes the + 128 of
@@ -702,10 +748,15 @@ __global__ void __launch_bounds__(kE4Threads, 1) fattn_e4_kernel(const ArgsE4 ae
 
     int st = 0;
     for (int ti = t_beg; ti < t_end; ++ti) {
-        cp_wait<0>();
-        __syncthreads();
-        const int next = st == kE4Stages - 1 ? 0 : st + 1;
-        if (ti + 1 < t_end) load_tile(ti + 1, next);
+        const int next = st == kSt - 1 ? 0 : st + 1;
+        if constexpr (kDrift) {
+            ask(ti + kE4Ahead);
+            bar_wait(bar(ti), ((ti - t_beg) / kSt) & 1);
+        } else {
+            cp_wait<0>();
+            __syncthreads();
+            if (ti + 1 < t_end) load_tile(ti + 1, next);
+        }
         const uint32_t sk = sbase + st * kE4Stage, sv = sk + kE4K;
         const uint8_t* const ss = smem + st * kE4Stage + kE4K + kE4V;
         st = next;
@@ -802,6 +853,10 @@ __global__ void __launch_bounds__(kE4Threads, 1) fattn_e4_kernel(const ArgsE4 ae
                 mma32e(o[2 * dp], pa[m2], v0, v1);
                 mma32e(o[2 * dp + 1], pa[m2], v2, v3);
             }
+        if constexpr (kDrift) {
+            __syncwarp();   // lane 0 arrives for all lanes: none reads the tile any more
+            if (lane == 0) bar_arrive(bar(ti) + 8);
+        }
     }
 
     l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
@@ -832,7 +887,6 @@ __global__ void __launch_bounds__(kE4Threads, 1) fattn_e4_kernel(const ArgsE4 ae
         }
     }
 }
-#endif
 
 // One warp per (row, head): merges the key ranges' partial sums, 4 dims per lane.
 template <int kW>
@@ -949,26 +1003,30 @@ void attn_prefill_k8(const __half* qkv, int ldq, const uint8_t* k8, const uint16
     launch(qkv, ldq, nullptr, k8, ks, vc, p0, n, out, ldo, scratch, true, s);
 }
 
-#ifdef CASCADE3_N1X
 void v4_decode_rows(const uint8_t* v8, const uint16_t* vs, int p0, int p1, uint8_t* v4, float* v4s, cudaStream_t s) {
     const int t0 = p0 / kBc, t1 = (p1 + kBc - 1) / kBc;
     if (p1 > p0) v4_decode_kernel<<<(t1 - t0) * kKVHeads, 256, 0, s>>>(v8, vs, t0, p1, v4, v4s);
 }
 
 void attn_prefill_e4(const __half* qkv, int ldq, const uint8_t* k8, const uint16_t* ks, const uint8_t* v4, const float* v4s,
-                     int p0, int n, __half* out, int ldo, void* scratch, cudaStream_t s) {
+                     int p0, int n, __half* out, int ldo, void* scratch, cudaStream_t s, bool drift) {
     if (n <= 0) return;
-    static const cudaError_t smem_set = cudaFuncSetAttribute(fattn_e4_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kE4Smem);
+    static const bool smem_set = [] {
+        cudaFuncSetAttribute(fattn_e4_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kE4Smem<true>);
+        cudaFuncSetAttribute(fattn_e4_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kE4Smem<false>);
+        return true;
+    }();
     (void)smem_set;
     const Plan pl = make_plan(n, p0, kE4Warps);
     size_t slots;
     ArgsE4 a{make_args(pl, qkv, ldq, p0, n, out, ldo, scratch, &slots, kE4Warps), v4, v4s};
     a.a.k8 = k8;
     a.a.ks = ks;
-    fattn_e4_kernel<<<dim3(pl.nrb * kKVHeads, pl.splits), kE4Threads, kE4Smem, s>>>(a);
+    const dim3 grid(pl.nrb * kKVHeads, pl.splits);
+    if (drift) fattn_e4_kernel<true><<<grid, kE4Threads, kE4Smem<true>, s>>>(a);
+    else fattn_e4_kernel<false><<<grid, kE4Threads, kE4Smem<false>, s>>>(a);
     if (slots) combine_kernel<kE4Warps><<<(n * kQHeads * 32 + 255) / 256, 256, 0, s>>>(a.a);
 }
-#endif
 
 size_t attn_prefill_scratch(int max_n, int max_ctx) {
     // The most splits for n rows come with the longest context (p0 = max_ctx - n); a chunk with fewer keys never
@@ -984,9 +1042,7 @@ size_t attn_prefill_scratch(int max_n, int max_ctx) {
         }
     };
     widest(kWarps);
-#ifdef CASCADE3_N1X
     widest(kE4Warps);
-#endif
     return most;
 }
 

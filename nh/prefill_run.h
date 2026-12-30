@@ -89,14 +89,24 @@ public:
         // 4,408 / 4,192 tok/s against 3,976 / 3,797 with f32 sums (RTX 4070)
         bool f16_sums = true;
         // The products in the FP8 form (gemm.h gemm_r8_f8: X and the weights as e4m3, 1.6-1.9x faster, ~3.6 % RMS
-        // error per product) on every chunk but verify steps, the experts' outputs in fp16. Its buffers replace xh
+        // error per product) on every chunk but verify steps, the experts' outputs in fp16 or fewer bits. Its buffers replace xh
         // and the f32 outputs: ~60 MB less at 16K rows (23 more GPU experts). machine.h kPromptF8 is the default.
         bool f8 = false;
+        // The laptop, with f8: the products in 8-bit whole numbers instead (gemm_i8.h, a third of e4m3's error).
+        // machine.h kPromptI8 is the default.
+        bool i8 = false;
+        // With f8: parts to compute in the exact form all the same (prefill_run.cpp `exact`: 1 Mamba, 2 attention, 4 the
+        // shared expert, 8 the routed experts, 32 the time steps in Mamba's input product, 64 Mamba's output product, 128
+        // attention's). 4 and 8 keep the fp16 rows of the whole chunk, 88 MB at 16K rows. With i8 the two output products
+        // are exact: they lose twice as much as the others (1.8 % of their outputs), and most of what the form does to
+        // the replies came from Mamba's.
+        static constexpr int kExactOutputs = 64 | 128;
+        int exact = 0;
         // The N1X's form of f8 takes X as two 4-bit terms (gemm_n4.h). true: the MoE layers' products (experts and
         // shared expert, up and down) take only the first one, half the tensor work: a plain NVFP4 X for them.
         bool moe4 = false;
-        // The N1X, with kv8 and f8: attention in 8 bits (fattn.h attn_prefill_e4), 1.4-1.6 times as fast; verify
-        // steps keep the exact form.
+        // With kv8 and f8 (the laptop: i8 and k8): attention in 8 bits (fattn.h attn_prefill_e4), 1.4-1.6 times as fast
+        // on the N1X; verify steps keep the exact form.
         bool attn4 = false;
         // Attention sums P V in FP16 per 64 keys (fattn.h attn_prefill_pv16: 1.22-1.29x faster attention).
         bool pv16 = false;

@@ -164,7 +164,8 @@ private:
                     piece_rows<Plain, T>(w[32 * i], s[8 * i], xv, acc);
                 }
             }
-            __threadfence_block();   // the unit is read before its place is filled again
+            __syncwarp();            // lane 0 asks for the next unit in this one's place: no lane may still read it
+            __threadfence_block();
             if (++slot == kSlots) slot = 0, phase ^= 1;
             ask();
         }
@@ -288,7 +289,8 @@ private:
         }
     }
     __device__ __forceinline__ void release(int pass, int u) {
-        __threadfence_block();   // the unit is read before its place is filled again
+        __syncwarp();            // lane 0 counts for all lanes: none may still read the unit when its place is filled again
+        __threadfence_block();
         int last = 0;
         if (lane == 0) last = atomicAdd(&r.done[slot], 1) == W - 1;
         if (__shfl_sync(0xffffffffu, last, 0)) {

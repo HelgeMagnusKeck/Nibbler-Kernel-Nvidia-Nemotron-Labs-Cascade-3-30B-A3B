@@ -47,13 +47,16 @@ Setup resolve(const Settings& st) {
     if (std::error_code ec; !std::filesystem::exists(o.routing_stats, ec)) o.routing_stats.clear();
     if (st.prompt_chunk > 0) o.prefill_rows = st.prompt_chunk;
     o.prompt_moe4 = st.prompt_4bit;
-    o.prompt_attn4 = !env("CASCADE3_NO_PROMPT_ATTN4");   // the N1X's: attention in 8 bits instead of 16
+    o.prompt_attn4 = !env("CASCADE3_NO_PROMPT_ATTN4");   // attention in 8 bits instead of 16
     o.route_trace = env("CASCADE3_ROUTE_TRACE");
     // The variables turn single forms off for comparisons; the options are the server's.
     o.adapt_spares = env("CASCADE3_NO_ADAPT") ? 0 : std::max(0, st.adapt_spares);
     o.lend = st.lend && !env("CASCADE3_NO_LEND");
     o.kv8 = st.kv8 != 0 && !env("CASCADE3_NO_KV8");
-    o.prompt_f8 = (kPromptF8 || env("CASCADE3_PROMPT_F8")) && !env("CASCADE3_NO_PROMPT_F8");   // else their exact form
+    o.prompt_f8 = !env("CASCADE3_NO_PROMPT_F8");              // else the products in their exact form
+    o.prompt_i8 = kPromptI8 && !env("CASCADE3_PROMPT_F8");   // the laptop's: whole numbers, not 8-bit floats
+    if (!o.prompt_i8) o.prompt_exact = 0;
+    if (const char* v = std::getenv("CASCADE3_PROMPT_EXACT")) o.prompt_exact = std::atoi(v);   // parts of it in their exact form
     o.prompt_pv16 = !env("CASCADE3_NO_PROMPT_PV16");   // FP32 P V sums in attention
     o.prompt_k8 = !env("CASCADE3_NO_PROMPT_K8");       // attention on decoded K
     o.prompt_f16_sums = !env("CASCADE3_NO_PROMPT_F16_SUMS");   // the matrix products' sums in f32
@@ -75,8 +78,8 @@ Setup resolve(const Settings& st) {
     }
     // 0 and small numbers keep the steps of up to kMaxRows, which cost nothing extra.
     if (st.copy_wide >= 0) s.copy_rows = std::clamp(st.copy_wide, kMaxRows, Model::max_draft_rows());
-    // The laptop's wide steps only after an exact read: after one in the FP8 form they get copied words wrong.
-    if (!kPromptF8 && o.prompt_f8) s.copy_rows = std::min(s.copy_rows, kMaxRows);
+    // The laptop's wide steps not after a read with 8-bit floats: they get copied words wrong then.
+    if (kPromptI8 && o.prompt_f8 && !o.prompt_i8) s.copy_rows = std::min(s.copy_rows, kMaxRows);
     s.warm_hold_s = std::max(0.0, st.warm_hold_s);
     return s;
 }

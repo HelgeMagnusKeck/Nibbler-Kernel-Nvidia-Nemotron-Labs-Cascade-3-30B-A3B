@@ -2,7 +2,7 @@
 // chunk), causal attention of fresh prompts and of chunks after a filled cache, chunks that are not a multiple of the
 // 8-row block, single rows on and beside tile edges, key splits, flat (q ~ N(0,1)) and peaked (q ~ N(0,36)) softmax,
 // for attn_prefill (FP32 sums), attn_prefill_pv16 (FP16 sums of P V, twice the tolerance) and attn_prefill_k8 (K as
-// kv8 codes, Q K in int32; against the reference on the decoded K, pv16's tolerance); on the N1X attn_prefill_e4 with
+// kv8 codes, Q K in int32; against the reference on the decoded K, pv16's tolerance); attn_prefill_e4 with
 // v4_decode_rows (against the reference on decoded K and V, a wide tolerance a value and 6 % RMS). Unwritten cache rows
 // hold NaN, so a read past the chunk shows. kv8 (nh/kv8.cuh): kv8_append_rows' codes, scales and decoded rows
 // and kv8_decode_rows' rows bit-equal to a CPU quantiser of the same form, nothing written past the chunk. Prints
@@ -39,17 +39,11 @@ constexpr int kMaxCtx = 70000;
 constexpr int kMaxN = 8192;
 // |err| <= atol + rtol |ref|: fp16 output rounding is 4.9e-4 |ref|, P in fp16 adds about as much; FP16 sums of P V
 // (attn_prefill_pv16) double the error.
-#ifdef CASCADE3_N1X
 // attn_prefill_e4 rounds Q to 8 bits and P and V to e4m3 (3 bits after the point): V ~ N(0,1), so an output of a
 // peaked softmax can be off by a sixteenth of a value of 3-4 and, with q ~ N(0,36), by the scores' own rounding.
 constexpr int kVariants = 4;
 constexpr double kAtol[kVariants] = {1e-3, 2e-3, 2e-3, 2.5e-1}, kRtol[kVariants] = {2e-3, 4e-3, 4e-3, 1e-1};
 constexpr const char* kName[kVariants] = {"f32", "pv16", "k8", "e4"};
-#else
-constexpr int kVariants = 3;
-constexpr double kAtol[kVariants] = {1e-3, 2e-3, 2e-3}, kRtol[kVariants] = {2e-3, 4e-3, 4e-3};
-constexpr const char* kName[kVariants] = {"f32", "pv16", "k8"};
-#endif
 
 struct Rng {
     uint64_t s;
@@ -198,7 +192,6 @@ int run_case(const Case& c, const Dev& d, const Dev8& d8, uint64_t seed) {
     CK(cudaMemset(d8.ks, 0xFF, static_cast<size_t>(kMaxCtx) * 8));
     CK(cudaMemcpy(d8.k8, k8.data(), k8.size(), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(d8.ks, k8s.data(), k8s.size() * 2, cudaMemcpyHostToDevice));
-#ifdef CASCADE3_N1X
     CK(cudaMemset(d8.v8, 0xFF, static_cast<size_t>(kMaxCtx) * kKV));
     CK(cudaMemset(d8.vs, 0xFF, static_cast<size_t>(kMaxCtx) * 8));
     CK(cudaMemcpy(d8.v8, v8.data(), v8.size(), cudaMemcpyHostToDevice));
@@ -206,8 +199,8 @@ int run_case(const Case& c, const Dev& d, const Dev8& d8, uint64_t seed) {
     CK(cudaMemset(d8.v4, 0xFF, fp4::nh::v4_bytes(kMaxCtx)));   // NaNs: a place left out shows
     fp4::nh::v4_decode_rows(d8.v8, d8.vs, 0, c.p0, d8.v4, d8.v4s, nullptr);   // the prefix, then the chunk
     fp4::nh::v4_decode_rows(d8.v8, d8.vs, c.p0, ctx, d8.v4, d8.v4s, nullptr);
-#endif
     std::vector<uint16_t> og[kVariants];
+    bool one_barrier = true;   // attn_prefill_e4's form with a barrier a tile gives the same bits, pads included
     for (int v = 0; v < kVariants; ++v) {
         CK(cudaMemset(d.out, 0xFF, out_bytes));
         if (v == 0)
@@ -216,13 +209,20 @@ int run_case(const Case& c, const Dev& d, const Dev8& d8, uint64_t seed) {
             fp4::nh::attn_prefill_pv16(d.qkv, kLdq, d.kc, d.vc, c.p0, c.n, d.out, kLdo, d.scratch, nullptr);
         else if (v == 2)
             fp4::nh::attn_prefill_k8(d.qkv, kLdq, d8.k8, d8.ks, d.vc, c.p0, c.n, d.out, kLdo, d.scratch, nullptr);
-#ifdef CASCADE3_N1X
         else
             fp4::nh::attn_prefill_e4(d.qkv, kLdq, d8.k8, d8.ks, d8.v4, d8.v4s, c.p0, c.n, d.out, kLdo, d.scratch, nullptr);
-#endif
         CK(cudaGetLastError());
         og[v].resize(static_cast<size_t>(c.n) * kLdo);
         CK(cudaMemcpy(og[v].data(), d.out, og[v].size() * 2, cudaMemcpyDeviceToHost));
+        if (v == 3) {
+            std::vector<uint16_t> with(og[v].size());
+            CK(cudaMemset(d.out, 0xFF, out_bytes));
+            fp4::nh::attn_prefill_e4(d.qkv, kLdq, d8.k8, d8.ks, d8.v4, d8.v4s, c.p0, c.n, d.out, kLdo, d.scratch, nullptr, false);
+            CK(cudaGetLastError());
+            CK(cudaMemcpy(with.data(), d.out, with.size() * 2, cudaMemcpyDeviceToHost));
+            one_barrier = with == og[v];
+            std::printf("e4 with a barrier a tile: %s\n", one_barrier ? "the same bits" : "OTHER BITS");
+        }
     }
 
     // the append: the caches equal kh / vh up to ctx, row ctx untouched
@@ -296,7 +296,7 @@ int run_case(const Case& c, const Dev& d, const Dev8& d8, uint64_t seed) {
             }
             for (int dd = 0; dd < kDim; ++dd)
                 for (int v = kv ? 2 : 0; v < (kv ? kVariants : 2); ++v)
-                    st[v][ri].add((v == 3 ? od : o)[dd] / l, h_float(og[v][static_cast<size_t>(t) * kLdo + h * kDim + dd]), v);
+                    st[v][ri].add((v >= 3 ? od : o)[dd] / l, h_float(og[v][static_cast<size_t>(t) * kLdo + h * kDim + dd]), v);
           }
     });
     int failed = 0;
@@ -314,7 +314,7 @@ int run_case(const Case& c, const Dev& d, const Dev8& d8, uint64_t seed) {
             std::printf("     %ld of %zu values outside |err| <= %.0e + %.0e |ref|\n", all.bad, rows.size() * kQ, kAtol[v],
                         kRtol[v]);
     }
-    return failed;
+    return failed + !one_barrier;
 }
 
 // kv8: a prefix of p0 positions (CPU codes), the chunk of n rows appended on the GPU, then all decoded again.
@@ -406,10 +406,8 @@ int main() {
     CK(cudaMalloc(&d8.v8, static_cast<size_t>(kMaxCtx) * kKV));
     CK(cudaMalloc(&d8.ks, static_cast<size_t>(kMaxCtx) * 8));
     CK(cudaMalloc(&d8.vs, static_cast<size_t>(kMaxCtx) * 8));
-#ifdef CASCADE3_N1X
     CK(cudaMalloc(&d8.v4, fp4::nh::v4_bytes(kMaxCtx)));
     CK(cudaMalloc(&d8.v4s, fp4::nh::v4_scales(kMaxCtx) * 4));
-#endif
 
     const Case cases[] = {
         {0, 1, 1, 0, "one row, fresh prompt"},
