@@ -35,17 +35,17 @@ void many_begin(const ManyIn* in, const uint16_t* emb, const float* w, ManyTab* 
 // prod8, prod8_taps (cells: slot 0's) and prod8_gate over 8 * blocks rows; y [splits][8 * blocks][ldy].
 void many_prod(const Prod& a, const Prod* b, int k, const uint16_t* x, int ldx, int blocks, cudaStream_t s);
 void many_prod_taps(const Prod& a, const uint16_t* cells, const ManyTab* tab, int blocks, cudaStream_t s);
-void many_prod_gate(const Prod& a, int k, const uint16_t* x, int ldx, uint16_t* x2, int ldy, int blocks, cudaStream_t s);
+void many_prod_gate(const Prod& a, float up_scale, int k, const uint16_t* x, int ldx, uint16_t* x2, int ldy, int blocks, cudaStream_t s);
 void many_conv_in(const uint16_t* x, const float* dyn, const float* base, uint16_t* y, int blocks, cudaStream_t s);
 void many_conv_out(const float* o, const float* dyn, const float* base, const float* w, float* resid, uint16_t* x, int blocks,
                    cudaStream_t s);
 // h.ring: slot 0's, of the layer (block) or of the first one (context); h.ctl is not read.
 void many_heads_block(const Heads& h, const ManyTab* tab, int blocks, cudaStream_t s);
 void many_heads_context(const Heads& h, const ManyTab* tab, int blocks, cudaStream_t s);
-void many_attend(const uint16_t* q, const uint16_t* ring, const ManyTab* tab, float* part, int blocks, cudaStream_t s);
-void many_attend_merge(const float* part, const ManyTab* tab, uint16_t* out, int blocks, cudaStream_t s);
+void many_attend(Form f, const uint16_t* q, const uint16_t* ring, const ManyTab* tab, float* part, int blocks, cudaStream_t s);
+void many_attend_merge(Form f, const float* part, const float* sink, const ManyTab* tab, uint16_t* out, int blocks, cudaStream_t s);
 // val, id, g: 8 rows a block, the first one of no use. out [blocks].
-void many_walk(const float* val, const int* id, const float* g, const uint16_t* A, const uint16_t* B, const ManyIn* in,
+void many_walk(Form f, const float* val, const int* id, const float* g, const uint16_t* A, const uint16_t* B, const ManyIn* in,
                Out* out, int blocks, cudaStream_t s);
 
 }  // namespace fp4::nh::df

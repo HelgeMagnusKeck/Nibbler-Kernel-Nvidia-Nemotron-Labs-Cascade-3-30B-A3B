@@ -221,6 +221,35 @@ def quant_mxfp8(w):
     return _by_rows(_mxfp8, w)
 
 
+_PAIRS = []
+
+
+def quant_nvfp4x2(w):
+    """quant.cpp quant_bf16_r8x2 dequantised (the kernel's option outputs-8bit): two NVFP4 codes under one block scale,
+    value = (E2M1 + E2M1 / 7) * scale * gs; per block of 16 the scale that lets the largest weight just fit or one of
+    its two neighbours on both sides, whichever has the smallest squared error."""
+    if not _PAIRS:
+        codes = np.concatenate([E2M1, -E2M1[1:]])
+        _PAIRS.append(np.unique((codes[:, None] + codes[None, :] / F32(7.0)).ravel()))
+    t = _PAIRS[0]
+    mid = (t[1:] + t[:-1]) / 2
+    gs = F32(np.abs(w).max()) / F32(6.0 * 448.0)
+
+    def chunk(wc):
+        b = wc.reshape(-1, 16)
+        fits = e4m3_code_rne(np.abs(b).max(axis=-1) / t[-1] / gs).astype(np.int32)
+        best, least = np.zeros_like(b), np.full(len(b), np.inf, F32)
+        for d in range(-2, 3):
+            s = E4M3[np.clip(fits + d, 1, 0x7E)] * gs
+            q = t[np.searchsorted(mid, b / s[:, None])] * s[:, None]
+            err = np.sum(np.square(q - b), axis=-1)
+            better = (err < least) & (b != 0).any(axis=-1)
+            best[better], least[better] = q[better], err[better]
+        return best.reshape(wc.shape)
+
+    return _by_rows(chunk, w)
+
+
 def quant_copy(w):
     """Diagnostic: the weights unchanged, through the quantised path (its KL must be 0)."""
     return w.copy()
@@ -236,7 +265,7 @@ def quant_noise(w, rel=2.0 ** -10):
 
 
 DENSE_SCHEMES = {"nvfp4": quant_nvfp4, "nvfp4_mse": quant_nvfp4_mse, "fp8_row": quant_fp8_row,
-                 "int8_row": quant_int8_row, "mxfp8": quant_mxfp8, "copy": quant_copy, "noise": quant_noise}
+                 "int8_row": quant_int8_row, "mxfp8": quant_mxfp8, "nvfp4x2": quant_nvfp4x2, "copy": quant_copy, "noise": quant_noise}
 
 # The BF16 matrices the engine quantises, by class; a class with several tensors is quantised as one row stack.
 DENSE_CLASSES = {

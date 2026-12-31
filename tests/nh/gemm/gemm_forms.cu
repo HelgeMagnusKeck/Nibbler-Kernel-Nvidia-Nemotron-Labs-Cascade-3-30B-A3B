@@ -119,6 +119,11 @@ void experts(int rounds) {
     CK(cudaMalloc(&dtiles, 1 << 20));
     CK(cudaMalloc(&dg, 2 * kE * sizeof(GemmGroup)));
     CK(cudaMalloc(&dummy, 4096));
+    N4Maps* dm;
+    std::vector<N4Maps> maps(2 * kE);
+    CK(cudaMalloc(&dm, maps.size() * sizeof(N4Maps)));
+    for (int e = 0; e < kE; ++e) n4_maps(up[e].nib, up[e].scl, kUp, kHid, &maps[e]), n4_maps(down[e].nib, down[e].scl, kHid, kUp, &maps[kE + e]);
+    CK(cudaMemcpy(dm, maps.data(), maps.size() * sizeof(N4Maps), cudaMemcpyHostToDevice));
     fill_half<<<1024, 256>>>(x, static_cast<size_t>(kChunk) * kHid, 7);
     n4_quant_rows(x, kHid, kChunk, kHid, q, qs, nullptr);
     struct Case { const char* what; int experts; bool uneven, scattered; };
@@ -137,8 +142,8 @@ void experts(int rounds) {
         std::vector<GemmGroup> gr(2 * kE);
         uint32_t z = 5;
         for (int e = 0, r = 0; e < c.experts; ++e) {
-            gr[e] = {up[e].nib, up[e].scl, up[e].gscale, r, n[e], nullptr};
-            gr[kE + e] = {down[e].nib, down[e].scl, down[e].gscale, r, n[e], nullptr};
+            gr[e] = {up[e].nib, up[e].scl, up[e].gscale, r, n[e], reinterpret_cast<const uint8_t*>(dm + e)};
+            gr[kE + e] = {down[e].nib, down[e].scl, down[e].gscale, r, n[e], reinterpret_cast<const uint8_t*>(dm + kE + e)};
             for (int i = 0; i < n[e]; ++i) {   // ascending, as assign_rows leaves them
                 z = z * 1664525u + 1013904223u;
                 g[r + i] = c.scattered ? static_cast<int>((static_cast<uint64_t>(i) * kChunk + (z >> 18)) / n[e]) % kChunk : (r + i) % kChunk;
@@ -146,11 +151,12 @@ void experts(int rounds) {
             r += n[e];
         }
         const int nt = gemm_grouped_tiles(gr.data(), c.experts, tiles, kGemmTileRowsF8);
+        n4_order_tiles(tiles);
         CK(cudaMemcpy(gather, g.data(), kBatch * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(dtiles, tiles.data(), tiles.size() * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(dg, gr.data(), gr.size() * sizeof(GemmGroup), cudaMemcpyHostToDevice));
         auto a = [&] { gemm_r8_grouped_n4_q(dg, kUp, kHid, dtiles, nt, q, qs, gather, kBatch, h, hs, nullptr); };
-        auto b = [&] { gemm_r8_grouped_n4_out(dg + kE, kHid, kUp, dtiles, nt, h, hs, nullptr, o, os, nullptr); };
+        auto b = [&] { gemm_r8_grouped_n4_out(dg + kE, kHid, kUp, dtiles, nt, h, hs, kBatch, o, os, nullptr); };
         once_ms(a, 8), once_ms(b, 8);
         std::vector<double> ma, mb, pk;
         for (int r = 0; r < rounds; ++r) {

@@ -44,6 +44,21 @@ __device__ __forceinline__ uint32_t hmul2(uint32_t a, uint32_t b) {
     asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
     return d;
 }
+__device__ __forceinline__ uint32_t word(const uint4& v, int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; }
+// Word j of a 16-byte R8 chunk and its 8 scales as fp16 pairs for mma: rows j (l) and j + 4 (h) at inputs 0, 1 and 2, 3.
+// An E2M1 code with its sign at bit 15 and the rest at bits 11..9 is code * 2^-14 in fp16; the scale's byte at bit 7 is
+// s * 2^-8, times 2^14: the product is the weight / gscale * 2^-8, exact.
+__device__ __forceinline__ void r8_words(uint32_t w, const uint2& s, int j, uint32_t& l0, uint32_t& h0, uint32_t& l1, uint32_t& h1) {
+    const uint32_t sel = 0x4040u + j * 0x0101u;
+    const uint32_t slo = hmul2(prmt(s.x, 0, sel) << 7, 0x74007400u), shi = hmul2(prmt(s.y, 0, sel) << 7, 0x74007400u);
+    const uint32_t t0 = prmt(w, 0, 0x4140), t1 = prmt(w, 0, 0x4342);
+    l0 = hmul2(((t0 << 12) & 0x80008000u) | ((t0 << 9) & 0x0E000E00u), slo);
+    l1 = hmul2(((t1 << 12) & 0x80008000u) | ((t1 << 9) & 0x0E000E00u), slo);
+    h0 = hmul2(((t0 << 8) & 0x80008000u) | ((t0 << 5) & 0x0E000E00u), shi);
+    h1 = hmul2(((t1 << 8) & 0x80008000u) | ((t1 << 5) & 0x0E000E00u), shi);
+}
+// The same of one code (the low half of a byte): code * 2^-14.
+__device__ __forceinline__ uint32_t code_bits(uint32_t w) { return ((w << 12) & 0x8000u) | ((w << 9) & 0x0E00u); }
 __device__ __forceinline__ void mma(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
@@ -78,26 +93,29 @@ __device__ __forceinline__ void head_out(const float* __restrict__ s, const floa
 }
 
 // ------------------------------------------------------------------------------------------------ attention
-// The target's tensor-core attention (kernels.cu attn_mma_kernel) for a block: a CTA takes one range of kDSplit
+// The target's tensor-core attention (kernels.cu attn_mma_kernel) for a block: a CTA takes one range of split
 // positions and one KV head, warp r the block's row r with its 16 query heads, so the 8 rows read the same keys and
-// values side by side. Ranges start at multiples of kDSplit, so one never wraps around the ring.
+// values side by side. Ranges start at multiples of the split, so one never wraps around the ring.
 constexpr float kScaleLog2 = 1.4426950408889634f * 0.08838834764831845f;   // log2(e) / sqrt(128)
 
-__device__ __forceinline__ void window_of(const Ctl* ctl, int& lo, int& hi) {
+template <Form kForm>
+__device__ __forceinline__ void window_of(const Ctl* ctl, int& lo, int& hi) {   // of all rows together
     hi = ctl->p + kDBlock;
-    lo = max(ctl->lo, hi - kDWindow);
+    lo = max(ctl->lo, (kForm == Form::dflash2 ? hi : ctl->p + 1) - kSizes<kForm>.window);
 }
-__device__ __forceinline__ uint32_t word(const uint4& v, int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; }
+constexpr float kNothing = -1e30f;   // a maximum over no key: finite, so that differences to it are numbers
 __device__ __forceinline__ uint32_t pack2(float a, float b) {
     const __half2 h = __floats2half2_rn(a, b);
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
+template <Form kForm>
 __device__ __forceinline__ void attend_body(const uint16_t* __restrict__ q, const uint16_t* __restrict__ ring,
                                             const Ctl* __restrict__ ctl, float* __restrict__ part, int split, int kvh) {
+    constexpr int kSplit = kSizes<kForm>.split;
     int lo, hi;
-    window_of(ctl, lo, hi);
-    const int s0 = ((lo / kDSplit) + split) * kDSplit;
+    window_of<kForm>(ctl, lo, hi);
+    const int s0 = ((lo / kSplit) + split) * kSplit;
     if (s0 >= hi) return;
     const int row = threadIdx.x >> 5, lane = threadIdx.x & 31, gr = lane >> 2, c = lane & 3;
     const uint16_t* kc = ring + (static_cast<size_t>(s0 & (kDRing - 1)) * kKVHeads + kvh) * kHeadDim;
@@ -117,8 +135,12 @@ __device__ __forceinline__ void attend_body(const uint16_t* __restrict__ q, cons
     float o[16][4];
 #pragma unroll
     for (int j = 0; j < 16; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
-    float m0 = neg_inf, m1 = neg_inf, l0 = 0.0f, l1 = 0.0f;
-    const int b0 = max(0, (lo - s0) & ~15), b1 = min(kDSplit, hi - s0);
+    float m0 = kNothing, m1 = kNothing, l0 = 0.0f, l1 = 0.0f;
+    const int b0 = max(0, (lo - s0) & ~15), b1 = min(kSplit, hi - s0);
+    if constexpr (kForm == Form::dspark) {   // the row's own: up to itself, as far back as the others
+        lo = max(ctl->lo, ctl->p + row + 1 - kSizes<kForm>.window);
+        hi = ctl->p + row + 1;
+    }
     struct Step {
         uint4 k[2][4], v[4][2];
     };
@@ -164,7 +186,7 @@ __device__ __forceinline__ void attend_body(const uint16_t* __restrict__ q, cons
         mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
         mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
         mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
-        const float n0 = fmaxf(m0, mx0 * kScaleLog2), n1 = fmaxf(m1, mx1 * kScaleLog2);   // finite: every step has a key
+        const float n0 = fmaxf(m0, mx0 * kScaleLog2), n1 = fmaxf(m1, mx1 * kScaleLog2);
         const float al0 = ex2_approx(m0 - n0), al1 = ex2_approx(m1 - n1);
         m0 = n0;
         m1 = n1;
@@ -210,15 +232,21 @@ __device__ __forceinline__ void attend_body(const uint16_t* __restrict__ q, cons
 }
 
 // Head h of the block's row, a thread per dim.
-__device__ __forceinline__ void merge_body(const float* __restrict__ part, const Ctl* __restrict__ ctl, uint16_t* __restrict__ out,
-                                           int h, int row) {
+template <Form kForm>
+__device__ __forceinline__ void merge_body(const float* __restrict__ part, const float* __restrict__ sink, const Ctl* __restrict__ ctl,
+                                           uint16_t* __restrict__ out, int h, int row) {
     int lo, hi;
-    window_of(ctl, lo, hi);
-    const int kvh = h >> 4, ns = (hi - 1) / kDSplit - lo / kDSplit + 1;
+    window_of<kForm>(ctl, lo, hi);
+    const int kvh = h >> 4, ns = (hi - 1) / kSizes<kForm>.split - lo / kSizes<kForm>.split + 1;
     constexpr size_t kStride = static_cast<size_t>(kKVHeads) * kDBlock * kDPart;
     const float* p = part + (static_cast<size_t>(kvh) * kDBlock + row) * kDPart + (h & 15) * 130;
     float mx = __int_as_float(0xff800000), l = 0.0f, a = 0.0f;
     for (int s = 0; s < ns; ++s) mx = fmaxf(mx, p[s * kStride + 128]);
+    if constexpr (kForm == Form::dspark) {
+        const float nowhere = sink[h] * 1.4426950408889634f;   // log2(e)
+        mx = fmaxf(mx, nowhere);
+        l = ex2_approx(nowhere - mx);
+    }
     for (int s = 0; s < ns; ++s) {
         const float f = ex2_approx(p[s * kStride + 128] - mx);
         l = fmaf(p[s * kStride + 129], f, l);
@@ -227,32 +255,76 @@ __device__ __forceinline__ void merge_body(const float* __restrict__ part, const
     out[row * kQDim + h * kHeadDim + threadIdx.x] = half_bits(a / l);
 }
 
+// ------------------------------------------------------------------------------------------------ candidates
+__device__ __forceinline__ bool before(float v, int i, float w, int j) { return v > w || (v == w && i < j); }
+
+// The kCount best (ties to the lower id) of the values the block's threads hold, kPer each, id = i0 + tid + i * threads.
+template <int kThreads, int kPer, int kCount = kDTop>
+__device__ void block_top(float (&v)[kPer], const int (&id)[kPer], float* sv, int* si, float* ov, int* oi) {
+    const int tid = threadIdx.x, warp = tid >> 5;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff, at = 0;
+    auto scan = [&] {
+        bv = -INFINITY, bi = 0x7fffffff;
+#pragma unroll
+        for (int i = 0; i < kPer; ++i)
+            if (before(v[i], id[i], bv, bi)) bv = v[i], bi = id[i], at = i;
+    };
+    scan();
+    for (int k = 0; k < kCount; ++k) {
+        float wv = bv;
+        int wi = bi;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float x = __shfl_xor_sync(0xffffffffu, wv, o);
+            const int j = __shfl_xor_sync(0xffffffffu, wi, o);
+            if (before(x, j, wv, wi)) wv = x, wi = j;
+        }
+        if ((tid & 31) == 0) sv[warp] = wv, si[warp] = wi;
+        __syncthreads();
+        wv = sv[0], wi = si[0];
+#pragma unroll
+        for (int w = 1; w < kThreads / 32; ++w)
+            if (before(sv[w], si[w], wv, wi)) wv = sv[w], wi = si[w];
+        if (tid == 0) ov[k] = wv, oi[k] = wi;
+        if (wi == bi) {
+            v[at] = -INFINITY;
+            scan();
+        }
+        __syncthreads();
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ the walk
-// 128 threads, 8 a candidate with 32 of the 256 ranks each: the drafts after token first().
-template <class First>
+// 128 threads, 8 a candidate with an eighth of the ranks each: the drafts after token first(). DSpark: g is not read.
+template <Form kForm, class First>
 __device__ __forceinline__ void walk_body(const float* __restrict__ val, const int* __restrict__ id, const float* __restrict__ g,
                                           const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, First first,
                                           Out* __restrict__ out) {
-    __shared__ float ag[kDRank], sc[kDTop];
+    constexpr int kRank = kSizes<kForm>.rank, kEach = kRank / 128, kPer = kRank / 8;   // ranks a thread loads, and sums
+    __shared__ float ag[kRank], sc[kDTop];
     __shared__ int next;
     const int t = threadIdx.x, cand = t >> 3, u = t & 7;
     if (t == 0) next = first();
     __syncthreads();
     for (int e = 0; e < kDDrafts; ++e) {
-        const uint32_t a = *reinterpret_cast<const uint32_t*>(A + static_cast<size_t>(next) * kDRank + 2 * t);
-        ag[2 * t] = bf(a & 0xffff) * g[e * kDRank + 2 * t];
-        ag[2 * t + 1] = bf(a >> 16) * g[e * kDRank + 2 * t + 1];
-        const int c = id[e * kDTop + cand];
-        uint4 b[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) b[i] = reinterpret_cast<const uint4*>(B + static_cast<size_t>(c) * kDRank + 32 * u)[i];
+        for (int i = kEach * t; i < kEach * t + kEach; i += 2) {
+            const uint32_t a = *reinterpret_cast<const uint32_t*>(A + static_cast<size_t>(next) * kRank + i);
+            ag[i] = bf(a & 0xffff);
+            ag[i + 1] = bf(a >> 16);
+            if constexpr (kForm == Form::dflash2) ag[i] *= g[e * kRank + i], ag[i + 1] *= g[e * kRank + i + 1];
+        }
+        const int c = id[e * kDTop + cand];
+        uint4 b[kPer / 8];
+#pragma unroll
+        for (int i = 0; i < kPer / 8; ++i) b[i] = reinterpret_cast<const uint4*>(B + static_cast<size_t>(c) * kRank + kPer * u)[i];
         __syncthreads();
         float s = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < kPer / 2; ++i) {
             const uint32_t w = word(b[i >> 2], i & 3);
-            s = fmaf(ag[32 * u + 2 * i], bf(w & 0xffff), s);
-            s = fmaf(ag[32 * u + 2 * i + 1], bf(w >> 16), s);
+            s = fmaf(ag[kPer * u + 2 * i], bf(w & 0xffff), s);
+            s = fmaf(ag[kPer * u + 2 * i + 1], bf(w >> 16), s);
         }
 #pragma unroll
         for (int o = 4; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);

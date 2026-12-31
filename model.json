@@ -32,10 +32,26 @@
       ]
     },
     {
+      "name": "drafter-dspark",
+      "title": "The drafter, trained for this model",
+      "about": "Writing is about a fifth faster with it, most of all code, thinking and explanations; replies stay the same.",
+      "folder": "cascade-3-dspark",
+      "gpus": ["nvidia:12.1"],
+      "required": false,
+      "option": "drafter",
+      "file": "",
+      "files": [
+        {"name": "config.json", "size": 1995, "sha256": "e390ae49aaf2137b4bf3009c229cba852c44032163bb151b20bbc2376d3a6125", "repo": "HelgeKeck/Nemotron-Labs-Cascade-3-30B-A3B-Nibbler", "commit": "a53082578c2669a361c6d0312480ad2cc97ee2d2", "path": "config.json"},
+        {"name": "LICENSE", "size": 2618, "sha256": "8a0c5e232551abcb102d1bd39a34866ef4520361b613bd6405d55b36562e4d88", "repo": "HelgeKeck/Nemotron-Labs-Cascade-3-30B-A3B-Nibbler", "commit": "a53082578c2669a361c6d0312480ad2cc97ee2d2", "path": "LICENSE"},
+        {"name": "model.safetensors", "size": 1349057504, "sha256": "14b63bf96fbd5c9a45b8c6f7c1bb848f42d99f0c471353bb33c6526c33d16883", "repo": "HelgeKeck/Nemotron-Labs-Cascade-3-30B-A3B-Nibbler", "commit": "a53082578c2669a361c6d0312480ad2cc97ee2d2", "path": "model.safetensors"}
+      ]
+    },
+    {
       "name": "drafter",
       "title": "The drafter",
-      "about": "A small model that guesses the next words: new code is written about 14 % faster on an RTX Spark. On an RTX 4070 thinking gets faster, but rewriting a file slower.",
+      "about": "A small model that guesses the next words: thinking gets faster, but rewriting a file slower.",
       "folder": "cascade-3-dflash2",
+      "gpus": ["nvidia:8.9"],
       "required": false,
       "option": "drafter",
       "file": "",

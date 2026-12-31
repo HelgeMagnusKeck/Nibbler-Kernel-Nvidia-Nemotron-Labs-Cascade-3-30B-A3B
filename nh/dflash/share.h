@@ -19,11 +19,18 @@ namespace fp4::nh {
 
 class DraftShare {
 public:
+    // The drafter's pass in plain steps. N1X: DFlash 2's 1.35 to 1.63 of 7.46 ms, DSpark's 1.68 to 1.93 of 7.7, by how full
+    // its window is. The laptop: DFlash 2's 2.35 of 9.6 ms, DSpark's not measured but a fifth longer, as it was on the N1X
+    // while that read the whole head too.
+    static constexpr float pass_cost(df::Form f) {
 #ifdef CASCADE3_N1X
-    static constexpr float kPass = 0.28f;   // the drafter's pass in plain steps: 2.08 of 7.46 ms
+        return f == df::Form::dflash2 ? 0.19f : 0.24f;
 #else
-    static constexpr float kPass = 0.25f;   // 2.35 of 9.6 ms
+        return f == df::Form::dflash2 ? 0.25f : 0.30f;
 #endif
+    }
+
+    explicit DraftShare(df::Form form = df::Form::dflash2) : form_(form), pass_(pass_cost(form)) {}
 
     // A verify step of r rows (up to 8) in plain steps.
     static constexpr float cost(int r) { return kStepCost.c[r]; }
@@ -52,7 +59,7 @@ public:
     }
     // After a round the drafter ran in: `drafted` of its tokens checked (0: a plain step), `kept` of them right.
     void update(int drafted, int kept) {
-        const float tok = static_cast<float>(kept + 1), spent = cost(drafted + 1) + kPass;
+        const float tok = static_cast<float>(kept + 1), spent = cost(drafted + 1) + pass_;
         rate_tok_ = 0.95f * rate_tok_ + 0.05f * tok;
         rate_cost_ = 0.95f * rate_cost_ + 0.05f * spent;
         account(drafted, kept, tok - spent, 64);
@@ -101,13 +108,23 @@ private:
             wait_ = 16;
         }
     }
-    // The share of drafts kept by confidence, slots after a miss not counted: four 1,024-token replies (code, Python,
-    // think then code; dflash2_eval.py), greedy.
-    static float share(float c) {
+    // The share of drafts kept by confidence, slots after a miss not counted: DFlash 2's of four 1,024-token replies
+    // (code, Python, think then code; dflash2_eval.py), DSpark's of four of 384 (code, Python, an explanation, prose;
+    // dspark_eval.py), greedy.
+    float share(float c) const {
+        if (form_ == df::Form::dspark) {
+            constexpr std::array<float, 14> x = {0.0f, 0.18f, 0.25f, 0.33f, 0.41f, 0.50f, 0.60f, 0.70f, 0.80f, 0.89f, 0.946f, 0.981f, 0.997f, 1.0f};
+            constexpr std::array<float, 14> y = {0.0f, 0.08f, 0.17f, 0.21f, 0.29f, 0.38f, 0.45f, 0.54f, 0.65f, 0.77f, 0.863f, 0.943f, 0.99f, 1.0f};
+            return between(x, y, c);
+        }
         constexpr std::array<float, 11> x = {0.0f, 0.22f, 0.31f, 0.44f, 0.55f, 0.68f, 0.77f, 0.89f, 0.95f, 0.986f, 1.0f};
         constexpr std::array<float, 11> y = {0.05f, 0.15f, 0.21f, 0.29f, 0.43f, 0.56f, 0.61f, 0.79f, 0.83f, 0.94f, 1.0f};
+        return between(x, y, c);
+    }
+    template <size_t N>
+    static float between(const std::array<float, N>& x, const std::array<float, N>& y, float c) {
         size_t i = 1;
-        while (i + 1 < x.size() && c > x[i]) ++i;
+        while (i + 1 < N && c > x[i]) ++i;
         return y[i - 1] + (y[i] - y[i - 1]) * std::clamp((c - x[i - 1]) / (x[i] - x[i - 1]), 0.0f, 1.0f);
     }
     static int bucket(float c) { return c < 0.4f ? 0 : c < 0.7f ? 1 : c < 0.95f ? 2 : 3; }
@@ -119,6 +136,8 @@ private:
     float p_[df::kDDrafts] = {};
     float rate_tok_ = 2.0f, rate_cost_ = 1.7f, gain_ = 0.0f;
     int rounds_ = 0, pause_ = 0, wait_ = 16;
+    df::Form form_;
+    float pass_;
 };
 
 // Asked before every step as nh::Drafter is, whose copies it takes when they promise more than the draft model.
@@ -126,7 +145,7 @@ class RoundDrafter {
 public:
     // copies false: no drafts from the text itself; use_model false: none of the draft model's, whatever is loaded.
     explicit RoundDrafter(Model& m, bool copies = true, bool use_model = true)
-        : m_(m), copies_(copies), on_(use_model && m.has_drafter()) {}
+        : m_(m), copies_(copies), on_(use_model && m.has_drafter()), share_(m.drafter_form()) {}
     // How many drafts to check next, written to d (at most room); 0: a plain step.
     Result<int> draft(std::span<const int32_t> h, const Sources& more, int room, int32_t* d) {
         pass_ = false;

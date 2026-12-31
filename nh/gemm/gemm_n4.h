@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <vector>
 
 #include "nh/gemm/gemm.h"
 
@@ -20,6 +21,7 @@ __host__ __device__ constexpr int n4_scales(int k) { return (k / 8 + 4 + 31) / 3
 
 // X fp16 [rows][ldx] -> the N4 form.
 void n4_quant_rows(const __half* x, int ldx, int rows, int k, uint8_t* q, uint8_t* s, cudaStream_t st);
+// The products. k >= 384: a tile has to fill the kernel's ring of stages (n4.cuh). n % 8 == 0.
 // terms: the terms of X the product takes; 1 is half the work, with the error of a plain NVFP4 X (RMS 10 % of the
 // outputs on random operands).
 // Y[t][n] = epi(gscale * sum_k W[n][k] * X[t][k]); store_f16, store_f32 or add_f32.
@@ -37,14 +39,26 @@ void gemm_r8_n4_split(const R8& w, const uint8_t* q, const uint8_t* s, int rows,
                       int ldy2, cudaStream_t st, int terms = 2);
 // Grouped (gemm_r8_grouped): tiles of at most kGemmTileRowsF8 rows; gather maps compact rows to X rows. rows: all
 // compact rows (the _q form finishes their scale records). y fp16.
+// GemmGroup::top is the address, on the GPU and a multiple of 128, of the matrix's N4Maps: how the copy engine finds
+// its pieces, 256 bytes for the launcher to make and to keep there. They hold for as long as the matrix stays where it is.
+struct alignas(64) N4Maps {
+    uint64_t v[32];
+};
+void n4_maps(const uint8_t* nib, const uint8_t* scl, int n, int k, N4Maps* to);
+// The tile list (gemm_grouped_tiles') in the order in which the SMs end together.
+void n4_order_tiles(std::vector<int>& tiles_host);
 void gemm_r8_grouped_n4(const GemmGroup* groups_dev, int n, int k, const int* tiles_dev, int ntiles, const uint8_t* q,
                         const uint8_t* s, const int* gather_dev, __half* y, int ldy, cudaStream_t st, int terms = 2);
 void gemm_r8_grouped_n4_q(const GemmGroup* groups_dev, int n, int k, const int* tiles_dev, int ntiles, const uint8_t* q,
                           const uint8_t* s, const int* gather_dev, int rows, uint8_t* q_out, uint8_t* s_out,
                           cudaStream_t st, int terms = 2);
-// gemm_r8_grouped_n4 with its outputs as gemm_r8_n4_out writes them.
+// The experts' second product: compact row i is row i of X. Outputs as gemm_r8_n4_out writes them.
 void gemm_r8_grouped_n4_out(const GemmGroup* groups_dev, int n, int k, const int* tiles_dev, int ntiles, const uint8_t* q,
-                            const uint8_t* s, const int* gather_dev, uint8_t* q_out, uint8_t* s_out, cudaStream_t st,
-                            int terms = 2);
+                            const uint8_t* s, int rows, uint8_t* q_out, uint8_t* s_out, cudaStream_t st, int terms = 2);
+
+// The number of a stream, for what a kernel keeps on the GPU from one launch of a stream to the next: launches of one
+// stream never run at the same time, and there are not more than kStreamNumbers streams with such kernels.
+inline constexpr int kStreamNumbers = 64;
+int stream_number(cudaStream_t st);
 
 }  // namespace fp4::nh

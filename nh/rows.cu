@@ -1,11 +1,15 @@
 // rows.cu - the kernels of rows.h. As in step.cu a product is a warp per group of 8 weight rows, its first weights asked for
 // before the kernel waits, and every number is computed in the order of kernels.cu's step. What differs with several rows: a
 // weight is decoded once and multiplied with every row's inputs, which the first blocks of a product's kernel normalise and
-// scale and the others read through the L1. The weights come by bulk copies into shared memory, not by loads: the SM's load
-// unit answers in order, so that weights on their way from memory would hold up every load of an input behind them.
+// scale and the others read through the L1 (the experts' come by copies too: too many for it). The weights come by bulk copies
+// into shared memory, not by loads: the SM's load unit answers in order, so that weights on their way from memory would hold
+// up every load of an input behind them. A copy has 2 KB where it can: the memory gives 279 GB/s to copies of 2 KB, 276 of
+// 1.5 KB, 270 of 1 KB and 224 of 512 bytes.
 #include "nh/rows.h"
 
 #include "nh/step.cuh"
+
+#include <type_traits>
 
 namespace fp4::nh {
 namespace {
@@ -71,12 +75,13 @@ __device__ __forceinline__ void piece_rows(const uint4& w, const uint2& sb, floa
     word_rows<3, Plain>(w.w, sb, x, acc);
 }
 
-// A warp's weights on their way: two units of four steps (a step: a piece of 4 inputs a lane) in shared memory, an mbarrier
-// each for the copies' arrival.
-constexpr int kSlots = 2, kFS = 4, kFed = 32 * kFS, kUnitNib = 16 * kFed, kUnitScl = 2 * kFed;
+// A warp's weights on their way: units of four steps (a step: a piece of 4 inputs a lane) in shared memory, an mbarrier each
+// for the copies' arrival.
+constexpr int kFS = 4, kFed = 32 * kFS, kUnitNib = 16 * kFed, kUnitScl = 2 * kFed;
+template <int Slots = 2>
 struct WarpRing {
-    alignas(16) uint8_t unit[kSlots][kUnitNib + kUnitScl];
-    uint64_t full[kSlots];
+    alignas(16) uint8_t unit[Slots][kUnitNib + kUnitScl];
+    uint64_t full[Slots];
 };
 __device__ __forceinline__ uint32_t smem_at(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
 __device__ __forceinline__ void expect(uint64_t* full, uint32_t bytes) {
@@ -87,30 +92,34 @@ __device__ __forceinline__ void bulk_copy(void* dst, const void* src, uint32_t b
                  "l"(src), "r"(bytes), "r"(smem_at(full)) : "memory");
 }
 
+__device__ __forceinline__ void init_arrivals(uint64_t* full, int n) {
+    for (int b = 0; b < n; ++b) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(smem_at(full + b)) : "memory");
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+}
+__device__ __forceinline__ void wait_arrival(const uint64_t* full, int phase) {
+    asm volatile("{\n .reg .pred p;\n WAIT_%=:\n mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
+                 " @!p bra WAIT_%=;\n}" ::"r"(smem_at(full)), "r"(phase) : "memory");
+}
+
 // step.cu's Feed for several rows: a warp's row groups of K inputs one after another, seg(0), seg(1), ... while seg.has(i);
 // seg.arrive(i) comes once before the first question about group i.
-template <int K, class Seg>
+template <int K, class Seg, int Slots = 2>
 struct RowFeed {
     static constexpr int kPieces = K / 4, kUnits = (kPieces + kFed - 1) / kFed;
     Seg& seg;
     int lane;
-    WarpRing& r;
+    WarpRing<Slots>& r;
     int ask_seg = 0, ask_unit = 0, ask_slot = 0, slot = 0, phase = 0;
 
-    __device__ __forceinline__ RowFeed(Seg& sg, int ln, WarpRing& ring) : seg(sg), lane(ln), r(ring) {}
+    __device__ __forceinline__ RowFeed(Seg& sg, int ln, WarpRing<Slots>& ring) : seg(sg), lane(ln), r(ring) {}
     __device__ __forceinline__ void start() {
-        if (lane == 0) {
-#pragma unroll
-            for (int b = 0; b < kSlots; ++b)
-                asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(smem_at(&r.full[b])) : "memory");
-            asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-        }
+        if (lane == 0) init_arrivals(r.full, Slots);
         __syncwarp();
 #pragma unroll
-        for (int b = 0; b < kSlots; ++b) ask();
+        for (int b = 0; b < Slots; ++b) ask();
     }
     // The next group's products with T rows (0: as many as out has) before the global scale: out[t] one of the 8 weight
-    // rows' per 4 lanes. x(t, c): row t's inputs 4c .. 4c + 3, times kUp.
+    // rows' per 4 lanes. x(t, c): row t's inputs 4c .. 4c + 3, times kUp, between x.begin() and x.end() for every unit.
     template <int Rows = 0, int U, class X>
     __device__ __forceinline__ void run(const X& x, bool tiny, float (&out)[U]) {
         constexpr int T = Rows ? Rows : U;
@@ -137,11 +146,7 @@ private:
             }
             if (++ask_unit == kUnits) ask_unit = 0, seg.arrive(++ask_seg);
         }
-        if (++ask_slot == kSlots) ask_slot = 0;
-    }
-    __device__ __forceinline__ void wait() const {
-        asm volatile("{\n .reg .pred p;\n WAIT_%=:\n mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
-                     " @!p bra WAIT_%=;\n}" ::"r"(smem_at(&r.full[slot])), "r"(phase) : "memory");
+        if (++ask_slot == Slots) ask_slot = 0;
     }
     template <bool Plain, int T, class X>
     __device__ __forceinline__ void sums(const X& x, float (&acc)[T][8]) {
@@ -151,23 +156,27 @@ private:
             for (int q = 0; q < 8; ++q) acc[t][q] = 0.0f;
 #pragma unroll 1
         for (int u = 0; u < kUnits; ++u) {
-            wait();
+            wait_arrival(&r.full[slot], phase);
+            // Into registers at once, so that the next unit is on its way into this one's place while the sums are made.
             const uint4* w = reinterpret_cast<const uint4*>(r.unit[slot]) + lane;
             const uint2* s = reinterpret_cast<const uint2*>(r.unit[slot] + kUnitNib) + (lane >> 2);
-#pragma unroll (T <= 4 ? kFS : 1)
-            for (int i = 0; i < kFS; ++i) {
-                const int c = kFed * u + 32 * i + lane;
-                if (c < kPieces) {
-                    float4 xv[T];
-#pragma unroll
-                    for (int t = 0; t < T; ++t) xv[t] = x(t, c);
-                    piece_rows<Plain, T>(w[32 * i], s[8 * i], xv, acc);
-                }
-            }
-            __syncwarp();            // lane 0 asks for the next unit in this one's place: no lane may still read it
+            static_assert(kFS == 4);
+            uint4 w0 = w[0], w1 = w[32], w2 = w[64], w3 = w[96];
+            uint2 s0 = s[0], s1 = s[8], s2 = s[16], s3 = s[24];
+            __syncwarp();            // no lane may still read the unit
             __threadfence_block();
-            if (++slot == kSlots) slot = 0, phase ^= 1;
+            if (++slot == Slots) slot = 0, phase ^= 1;
             ask();
+            x.begin();
+#pragma unroll 1                     // (unrolled, a unit is decoded all at once and the registers do not suffice)
+            for (int i = 0, c = kFed * u + lane; i < kFS && c < kPieces; ++i, c += 32) {
+                float4 xv[T];
+#pragma unroll
+                for (int t = 0; t < T; ++t) xv[t] = x(t, c);
+                piece_rows<Plain, T>(w0, s0, xv, acc);
+                w0 = w1, w1 = w2, w2 = w3, s0 = s1, s1 = s2, s2 = s3;
+            }
+            x.end();
         }
     }
 };
@@ -178,129 +187,77 @@ struct OneGroup {
     __device__ __forceinline__ void arrive(int) const {}
     __device__ __forceinline__ Group operator()(int) const { return g; }
 };
+// A row group of a matrix in 8 bits: the first nibbles, then the second (nh.h r8_rest).
+struct BothParts {
+    Group part[2];
+    __device__ __forceinline__ bool has(int i) const { return i < 2; }
+    __device__ __forceinline__ void arrive(int) const {}
+    __device__ __forceinline__ Group operator()(int i) const { return part[i]; }
+};
 // Rows of K inputs one after another.
 template <int K, int T>
 struct RowsAt {
     const float4* x;
     __device__ __forceinline__ explicit RowsAt(const float* p) : x(reinterpret_cast<const float4*>(p)) {}
+    __device__ __forceinline__ void begin() const {}
+    __device__ __forceinline__ void end() const {}
     __device__ __forceinline__ float4 operator()(int t, int c) const { return __ldg(x + c + static_cast<size_t>(t) * (K / 4)); }
 };
 
-// The same for a whole block whose warps multiply the same inputs: S units of kUS steps, W row groups' nibbles and scales and
-// R rows of inputs, these by bulk copies too.
-constexpr int kUS = 2, kUnit = 32 * kUS;
-template <int W, int R, int S>
-struct Ring {
-    struct Slot {
-        alignas(16) uint4 nib[W][kUnit];
-        uint2 scl[W][kUnit / 4];
-        float4 x[R][kUnit];
-    } slot[S];
-    uint64_t full[S];   // two arrivals a round, the weights' and the inputs'
-    int done[S];        // warps through with it
+// The inputs of a block whose W warps multiply the same rows, up to R, pass after pass, by bulk copies too: S units in
+// shared memory as RowFeed's. job.has(pass), job.rows(pass) and job.row(pass, j). The warp that is the last through with a
+// unit asks for the next one in its place.
+template <int R, int S>
+struct InputRing {
+    alignas(16) float4 x[S][R][kFed];
+    uint64_t full[S];
+    int done[S];   // warps through with it
 };
-
-// step.cu's Feed for several rows and a whole block: `job.passes` times W row groups of K inputs, a warp each, all with
-// the same rows of x: job.group(pass, warp), job.rows(pass) and job.row(pass, j). The warp that is the last through with
-// a unit asks for the next one in its place.
 template <int K, class Job, int W, int R, int S>
-struct Stream {
-    static constexpr int kPieces = K / 4, kUnits = (kPieces + kUnit - 1) / kUnit;
-    static_assert(S <= kUnits && S <= W && 2 * W <= 32);
+struct BlockRows {
+    static constexpr int kPieces = K / 4, kUnits = (kPieces + kFed - 1) / kFed;
+    static_assert(S <= kUnits && S <= W);
     const Job& job;
-    Ring<W, R, S>& r;
+    InputRing<R, S>& r;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    int slot = 0, phase = 0;
+    mutable int slot = 0, phase = 0, pass = 0, u = 0;
 
-    __device__ __forceinline__ Stream(const Job& j, Ring<W, R, S>& ring) : job(j), r(ring) {}
-    // The first units' weights (holds a barrier), then, once x is there, their inputs.
-    __device__ __forceinline__ void start() {
+    __device__ __forceinline__ BlockRows(const Job& j, InputRing<R, S>& ring) : job(j), r(ring) {}
+    __device__ __forceinline__ void init() {   // holds a barrier
         if (threadIdx.x == 0) {
-#pragma unroll
-            for (int b = 0; b < S; ++b) {
-                asm volatile("mbarrier.init.shared::cta.b64 [%0], 2;" ::"r"(smem_at(&r.full[b])) : "memory");
-                r.done[b] = 0;
-            }
-            asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+            init_arrivals(r.full, S);
+            for (int b = 0; b < S; ++b) r.done[b] = 0;
         }
         __syncthreads();
-        if (warp < S) ask_weights(warp, 0, warp);
     }
-    __device__ __forceinline__ void start_x() {
-        if (warp < S) ask_x(warp, 0, warp);
+    __device__ __forceinline__ void start() {   // once the inputs are there
+        if (warp < S) ask(warp, 0, warp);
     }
-    // The warp's products with T rows of a pass before the global scale: out[t] one of the 8 weight rows' per 4 lanes.
-    template <int T, int U>
-    __device__ __forceinline__ void run(int pass, bool tiny, float (&out)[U]) {
-        float acc[T][8];
-        if (tiny) sums<true, T>(pass, acc);
-        else sums<false, T>(pass, acc);
-#pragma unroll
-        for (int t = 0; t < T; ++t) {
-            out[t] = warp_sum8(acc[t], lane);
-            if (!tiny) out[t] *= kDown;
+    __device__ __forceinline__ void begin() const { wait_arrival(&r.full[slot], phase); }
+    __device__ __forceinline__ float4 operator()(int t, int c) const { return r.x[slot][t][c - kFed * u]; }
+    __device__ __forceinline__ void end() const {
+        __syncwarp();            // lane 0 counts for all lanes: none may still read the unit when its place is filled again
+        __threadfence_block();
+        const int at = slot;
+        int last = 0, next = u + S, p = pass;
+        if (lane == 0) last = atomicAdd(&r.done[at], 1) == W - 1;
+        if (++slot == S) slot = 0, phase ^= 1;
+        if (++u == kUnits) u = 0, ++pass;
+        if (__shfl_sync(0xffffffffu, last, 0)) {
+            if (lane == 0) r.done[at] = 0;
+            __threadfence_block();
+            if (next >= kUnits) next -= kUnits, ++p;
+            ask(at, p, next);
         }
     }
 
 private:
-    __device__ __forceinline__ static int pieces(int u) { return min(kUnit, kPieces - kUnit * u); }
-    __device__ __forceinline__ void ask_weights(int at, int pass, int u) {
-        if (pass >= job.passes) return;
-        const int n = pieces(u);
-        if (lane == 0) expect(&r.full[at], W * 18 * n);
-        __syncwarp();
-        if (lane < 2 * W) {
-            const Group g = job.group(pass, lane >> 1);
-            const bool scl = lane & 1;
-            bulk_copy(scl ? static_cast<void*>(r.slot[at].scl[lane >> 1]) : r.slot[at].nib[lane >> 1],
-                      scl ? static_cast<const void*>(g.c + kUnit / 4 * u) : g.n + kUnit * u, scl ? 2 * n : 16 * n, &r.full[at]);
-        }
-    }
-    __device__ __forceinline__ void ask_x(int at, int pass, int u) {
-        if (pass >= job.passes) return;
-        const int n = pieces(u), rows = job.rows(pass);
+    __device__ __forceinline__ void ask(int at, int p, int unit) const {
+        if (!job.has(p)) return;
+        const int n = min(kFed, kPieces - kFed * unit), rows = job.rows(p);
         if (lane == 0) expect(&r.full[at], rows * 16 * n);
         __syncwarp();
-        if (lane < rows) bulk_copy(r.slot[at].x[lane], job.row(pass, lane) + kUnit * u, 16 * n, &r.full[at]);
-    }
-    template <bool Plain, int T>
-    __device__ __forceinline__ void sums(int pass, float (&acc)[T][8]) {
-#pragma unroll
-        for (int t = 0; t < T; ++t)
-#pragma unroll
-            for (int q = 0; q < 8; ++q) acc[t][q] = 0.0f;
-#pragma unroll 1
-        for (int u = 0; u < kUnits; ++u) {
-            asm volatile("{\n .reg .pred p;\n WAIT_%=:\n mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
-                         " @!p bra WAIT_%=;\n}" ::"r"(smem_at(&r.full[slot])), "r"(phase) : "memory");
-            const auto& sl = r.slot[slot];
-#pragma unroll (T <= 4 ? kUS : 1)
-            for (int i = 0; i < kUS; ++i) {
-                const int c = 32 * i + lane;
-                if (kPieces % 32 == 0 ? kUnit * u + 32 * i < kPieces : kUnit * u + c < kPieces) {
-                    float4 xv[T];
-#pragma unroll
-                    for (int t = 0; t < T; ++t) xv[t] = sl.x[t][c];
-                    piece_rows<Plain, T>(sl.nib[warp][c], sl.scl[warp][c >> 2], xv, acc);
-                }
-            }
-            release(pass, u);
-            if (++slot == S) slot = 0, phase ^= 1;
-        }
-    }
-    __device__ __forceinline__ void release(int pass, int u) {
-        __syncwarp();            // lane 0 counts for all lanes: none may still read the unit when its place is filled again
-        __threadfence_block();
-        int last = 0;
-        if (lane == 0) last = atomicAdd(&r.done[slot], 1) == W - 1;
-        if (__shfl_sync(0xffffffffu, last, 0)) {
-            if (lane == 0) r.done[slot] = 0;
-            __threadfence_block();
-            u += S;
-            if (u >= kUnits) u -= kUnits, ++pass;
-            ask_weights(slot, pass, u);
-            ask_x(slot, pass, u);
-        }
+        if (lane < rows) bulk_copy(r.x[at][lane], job.row(p, lane) + kFed * unit, 16 * n, &r.full[at]);
     }
 };
 
@@ -490,7 +447,7 @@ constexpr int kZBlocks = kMInner / 8 / kRW, kInBlocks = kMInProj / 8 / kRW, kXBl
 template <int T, class Seqs>
 __global__ void __launch_bounds__(kRT, 3) rows_in_proj_kernel(R8Dev w, const float* norm, MambaW m, const float* x, float* xs,
                                                            float* zs, Seqs seqs, const uint32_t* tick, uint32_t* sy) {
-    __shared__ WarpRing ring[kRW];
+    __shared__ WarpRing<> ring[kRW];
     pdl_trigger();
     const uint32_t now = load_now(tick) + 1;
     int b = blockIdx.x;
@@ -640,12 +597,12 @@ __global__ void __launch_bounds__(256) rows_ssm_slots_kernel(MambaW m, SlotMamba
     if (h == 0 && blockIdx.y == 0) pdl_wait();   // done only when all of in_proj is
 }
 
-// x += W in for 4096 inputs a row.
+// x += W in for 4096 inputs a row; Eight: W in 8 bits.
 constexpr int kOutBlocks = kHidden / 8 / kRW;   // 84
-template <int T, bool Gated>
-__global__ void __launch_bounds__(kRT, 3) rows_out_kernel(R8Dev w, const float* in, const float* gate, const float* norm_w,
+template <int T, bool Gated, bool Eight>
+__global__ void __launch_bounds__(kRT, 3) rows_out_kernel(R8Dev w, const uint8_t* rest, const float* in, const float* gate, const float* norm_w,
                                                        float* xs, float* x, const uint32_t* tick, uint32_t* sy) {
-    __shared__ WarpRing ring[kRW];
+    __shared__ WarpRing<> ring[kRW];
     pdl_trigger();
     const uint32_t now = load_now(tick) + 1;
     const int b = blockIdx.x;
@@ -655,8 +612,10 @@ __global__ void __launch_bounds__(kRT, 3) rows_out_kernel(R8Dev w, const float* 
     }
     const int lane = threadIdx.x & 31, group = (b - 2 * T) * kRW + (threadIdx.x >> 5);
     const bool holds = (lane & 3) == 0;
-    OneGroup one{group_at<kMInner>(w.nib, w.scl, group)};
-    RowFeed<kMInner, OneGroup> f(one, lane, ring[threadIdx.x >> 5]);
+    using Parts = std::conditional_t<Eight, BothParts, OneGroup>;
+    Parts parts{group_at<kMInner>(w.nib, w.scl, group)};
+    if constexpr (Eight) parts.part[1] = group_at<kMInner>(rest, w.scl, group);
+    RowFeed<kMInner, Parts> f(parts, lane, ring[threadIdx.x >> 5]);
     f.start();
     wait_done(sy + kInner, now);
     float* dst = x + 8 * group + (lane >> 2);
@@ -664,17 +623,24 @@ __global__ void __launch_bounds__(kRT, 3) rows_out_kernel(R8Dev w, const float* 
     if (holds)
 #pragma unroll
         for (int t = 0; t < T; ++t) old[t] = dst[static_cast<size_t>(t) * kHidden];
-    f.run(RowsAt<kMInner, T>(xs), load_now(sy + kTinyInner) == now, v);
+    const bool tiny = load_now(sy + kTinyInner) == now;
+    f.run(RowsAt<kMInner, T>(xs), tiny, v);
+    float u[T];
+    if constexpr (Eight) f.run(RowsAt<kMInner, T>(xs), tiny, u);
     if (holds)
 #pragma unroll
-        for (int t = 0; t < T; ++t) dst[static_cast<size_t>(t) * kHidden] = v[t] * w.gscale + old[t];
+        for (int t = 0; t < T; ++t) {
+            float to = v[t] * w.gscale + old[t];
+            if constexpr (Eight) to = u[t] * (w.gscale * kR8Rest) + to;
+            dst[static_cast<size_t>(t) * kHidden] = to;
+        }
 }
 
 // W norm(x) for the attention's q, k, v and the head.
 template <int T>
 __global__ void __launch_bounds__(kRT, 3) rows_hidden_kernel(R8Dev w, const float* norm, const float* x, float* xs, float* y,
                                                           int ldy, const uint32_t* tick, uint32_t* sy) {
-    __shared__ WarpRing ring[kRW];
+    __shared__ WarpRing<> ring[kRW];
     pdl_trigger();
     const uint32_t now = load_now(tick) + 1;
     const int b = blockIdx.x;
@@ -703,7 +669,7 @@ template <int T>
 __global__ void __launch_bounds__(kRT, 3) rows_moe_start_kernel(const uint16_t* rw, R8Dev su, const float* norm, const float* x,
                                                              float* xs, float* rlog, float* shh, const uint32_t* tick,
                                                              uint32_t* sy) {
-    __shared__ WarpRing ring[kRW];
+    __shared__ WarpRing<3> ring[kRW];
     pdl_trigger();
     const uint32_t now = load_now(tick) + 1;
     int b = blockIdx.x;
@@ -740,7 +706,7 @@ __global__ void __launch_bounds__(kRT, 3) rows_moe_start_kernel(const uint16_t* 
     }
     const int group = (b - kRouterBlocks) * kRW + warp;
     OneGroup one{group_at<kHidden>(su.nib, su.scl, group)};
-    RowFeed<kHidden, OneGroup> f(one, lane, ring[threadIdx.x >> 5]);
+    RowFeed<kHidden, OneGroup, 3> f(one, lane, ring[threadIdx.x >> 5]);
     f.start();
     wait_done(sy + kNormed, now);
     float v[T];
@@ -857,96 +823,113 @@ __device__ __forceinline__ void run_unit(Feed& f, const X& x, int n, bool tiny, 
     else f.template run<4>(x, tiny, v);
 }
 
-// The units' row groups, dealt out to whatever warps are there, one at a time: a warp draws its next one as it starts on
-// the one before.
-constexpr int kUpGroups = kInter / 8;
-constexpr int kUpBlocks = 96;   // two an SM: more of them leave less L1 for the inputs
-struct Deal {
-    ExpertPool ex;
-    const RowUnit* un;
-    uint32_t* count;
-    int total, drawn = 0, even = 0, odd = 0;   // (an array would lie in local memory)
-    __device__ __forceinline__ void draw() {
-        if ((threadIdx.x & 31) == 0) drawn = static_cast<int>(atomicAdd(count, 1u));
-    }
-    __device__ __forceinline__ void arrive(int i) { (i & 1 ? odd : even) = __shfl_sync(0xffffffffu, drawn, 0); }
-    __device__ __forceinline__ int item(int i) const { return i & 1 ? odd : even; }
-    __device__ __forceinline__ bool has(int i) const { return item(i) < total; }
-    __device__ __forceinline__ Group operator()(int i) const {
-        const uint8_t* e = ex.base + static_cast<size_t>(un[item(i) / kUpGroups].slot) * ex.stride;
-        return group_at<kHidden>(e, e + kExNib, item(i) % kUpGroups);
-    }
-};
-struct UnitRows {
-    const float4* row[kUnitRows];
-    __device__ __forceinline__ float4 operator()(int t, int c) const { return __ldg(row[t] + c); }
-};
-
-// Blocks 0 .. T-1 the choice, then blocks for the chosen experts' up, then the shared expert's down, behind all of the
-// start.
+// Blocks 0 .. T-1 the choice, then blocks for the shared expert's down, behind all of the start.
 template <int T>
-__global__ void __launch_bounds__(kRT, 3) rows_moe_up_kernel(const float* rlog, const float* bias, const int16_t* gpu_slot,
-                                                               ExpertPool ex, const float* xs, R8Dev sd, const float* shh,
-                                                               float* hh, float* sho, RowSel sel, const uint32_t* tick,
-                                                               uint32_t* sy) {
-    __shared__ WarpRing ring[kRW];
+__global__ void __launch_bounds__(kRT, 3) rows_moe_choose_kernel(const float* rlog, const float* bias, const int16_t* gpu_slot,
+                                                                   R8Dev sd, const float* shh, float* sho, RowSel sel,
+                                                                   const uint32_t* tick, uint32_t* sy) {
+    __shared__ WarpRing<> ring[kRW];
     pdl_trigger();
     const uint32_t now = load_now(tick) + 1;
-    int b = blockIdx.x;
+    const int b = blockIdx.x;
     if (b < T) {
         choose(rlog, bias, gpu_slot, sel, sy, now, b, T);
         return;
     }
-    b -= T;
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const bool holds = (lane & 3) == 0;
-    if (b >= kUpBlocks) {
-        const int group = (b - kUpBlocks) * kRW + warp;
-        OneGroup one{group_at<kSharedInter>(sd.nib, sd.scl, group)};
-        RowFeed<kSharedInter, OneGroup> f(one, lane, ring[warp]);
-        f.start();
-        pdl_wait();
-        float v[T];
-        f.run(RowsAt<kSharedInter, T>(shh), load_now(sy + kTinyShared) == now, v);
-        if (holds)
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, group = (b - T) * kRW + warp;
+    OneGroup one{group_at<kSharedInter>(sd.nib, sd.scl, group)};
+    RowFeed<kSharedInter, OneGroup> f(one, lane, ring[warp]);
+    f.start();
+    pdl_wait();
+    float v[T];
+    f.run(RowsAt<kSharedInter, T>(shh), load_now(sy + kTinyShared) == now, v);
+    if ((lane & 3) == 0)
 #pragma unroll
-            for (int t = 0; t < T; ++t) sho[static_cast<size_t>(t) * kHidden + 8 * group + (lane >> 2)] = v[t] * sd.gscale;
-        return;
+        for (int t = 0; t < T; ++t) sho[static_cast<size_t>(t) * kHidden + 8 * group + (lane >> 2)] = v[t] * sd.gscale;
+}
+
+// The units' ups, 8 row groups at a time, dealt out to whatever blocks are there: a block draws its next ones as it starts
+// on those before. Its first warp to get there draws for all.
+constexpr int kUpBlocks = 48, kUpW = 8, kUpParts = kInter / 8 / kUpW;   // 29 parts a unit
+struct Dealt {
+    int claimed;
+    volatile int ready;     // draws done
+    volatile int part[4];   // of the last ones
+};
+struct UpJob {
+    ExpertPool ex;
+    const RowUnit* un;
+    const float4* x;
+    uint32_t* count;
+    Dealt& d;
+    int lane, warp, total = 0;
+    __device__ __forceinline__ void draw(int pass) const {
+        if (lane != 0 || atomicCAS(&d.claimed, pass, pass + 1) != pass) return;
+        d.part[pass & 3] = static_cast<int>(atomicAdd(count, 1u));
+        __threadfence_block();
+        d.ready = pass + 1;
     }
+    __device__ __forceinline__ int part(int pass) const {
+        while (d.ready <= pass) {}
+        return d.part[pass & 3];
+    }
+    __device__ __forceinline__ bool has(int pass) const { return part(pass) < total; }
+    __device__ __forceinline__ const RowUnit& unit(int pass) const { return un[part(pass) / kUpParts]; }
+    __device__ __forceinline__ int group(int pass) const { return part(pass) % kUpParts * kUpW + warp; }
+    __device__ __forceinline__ int rows(int pass) const { return run_rows(unit(pass).n); }
+    __device__ __forceinline__ const float4* row(int pass, int j) const {
+        return x + static_cast<size_t>(unit(pass).at[j] / kTopK) * (kHidden / 4);
+    }
+    __device__ __forceinline__ void arrive(int) const {}
+    __device__ __forceinline__ Group operator()(int pass) const {
+        const uint8_t* e = ex.base + static_cast<size_t>(unit(pass).slot) * ex.stride;
+        return group_at<kHidden>(e, e + kExNib, group(pass));
+    }
+};
+
+// The chosen experts' up, a block for each SM. Its inputs are the start's, there before the router's count.
+template <int T>
+__global__ void __launch_bounds__(32 * kUpW, 1) rows_moe_up_kernel(ExpertPool ex, const float* xs, float* hh, RowSel sel,
+                                                                     const uint32_t* tick, uint32_t* sy) {
+    pdl_trigger();
+    __shared__ WarpRing<> ring[kUpW];
+    __shared__ InputRing<kUnitRows, 2> inputs;
+    __shared__ Dealt dealt;
     __shared__ RowUnit un[T * kTopK];
     __shared__ float gs[T * kTopK];
+    const uint32_t now = load_now(tick) + 1;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (threadIdx.x == 0) dealt.claimed = 0, dealt.ready = 0;
     wait_done(sy + kListed, now);
-    Deal deal{ex, un, sy + kDealt, 0};
-    deal.draw();
-    deal.total = stage_units(sel, ex.up, un, gs) * kUpGroups;
-    deal.arrive(0);
-    if (!deal.has(0)) return;   // (a warp for itself)
-    RowFeed<kHidden, Deal> f(deal, lane, ring[warp]);
-    deal.draw();
+    UpJob job{ex, un, reinterpret_cast<const float4*>(xs), sy + kDealt, dealt, lane, warp};
+    job.draw(0);
+    job.total = stage_units(sel, ex.up, un, gs) * kUpParts;
+    BlockRows<kHidden, UpJob, kUpW, kUnitRows, 2> x(job, inputs);
+    RowFeed<kHidden, UpJob> f(job, lane, ring[warp]);
+    x.init();
     f.start();
+    x.start();
     const bool tiny = load_now(sy + kTinyIn) == now;   // of the start's norms, done before the router
-    const float4* x4 = reinterpret_cast<const float4*>(xs);
     bool ty = false;
 #pragma unroll 1
-    for (int i = 0; deal.has(i); ++i) {
-        const int item = deal.item(i), k = item / kUpGroups, row = 8 * (item % kUpGroups) + (lane >> 2);
-        if (i) deal.draw();
-        const RowUnit q = un[k];
-        UnitRows xr;
-#pragma unroll
-        for (int j = 0; j < kUnitRows; ++j) xr.row[j] = x4 + static_cast<size_t>(q.at[j] / kTopK) * (kHidden / 4);
+    for (int i = 0; job.has(i); ++i) {
+        job.draw(i + 1);
+        const RowUnit q = job.unit(i);
+        const float g = gs[job.part(i) / kUpParts];
+        const int row = 8 * job.group(i) + (lane >> 2);
         float v[kUnitRows];
-        run_unit(f, xr, q.n, tiny, v);
-        if (holds)
+        run_unit(f, x, q.n, tiny, v);
+        if ((lane & 3) == 0)
 #pragma unroll
             for (int t = 0; t < kUnitRows; ++t)
                 if (t < q.n) {
-                    const float u = fmaxf(v[t] * gs[k], 0.0f), o = u * u;
+                    const float u = fmaxf(v[t] * g, 0.0f), o = u * u;
                     ty |= is_tiny(o);
                     hh[static_cast<size_t>(q.at[t]) * kInter + row] = o * kUp;
                 }
     }
     mark_tiny(ty, sy + kTinyExpert, now);
+    if (blockIdx.x == 0) pdl_wait();   // done only when the shared expert is
 }
 
 // The experts' down and moe_combine_kernel's sum: a warp computes its 8 output rows of every unit one after another, then
@@ -956,10 +939,12 @@ struct DownJob {
     ExpertPool ex;
     const RowUnit* un;
     const float4* h;
-    int first, passes;
-    __device__ __forceinline__ Group group(int pass, int warp) const {
+    int group, passes;
+    __device__ __forceinline__ bool has(int pass) const { return pass < passes; }
+    __device__ __forceinline__ void arrive(int) const {}
+    __device__ __forceinline__ Group operator()(int pass) const {
         const uint8_t* e = ex.base + static_cast<size_t>(un[pass].slot) * ex.stride + kExpertUpBytes;
-        return group_at<kInter>(e, e + kExNib, first + warp);
+        return group_at<kInter>(e, e + kExNib, group);
     }
     __device__ __forceinline__ int rows(int pass) const { return run_rows(un[pass].n); }
     __device__ __forceinline__ const float4* row(int pass, int j) const {
@@ -970,7 +955,8 @@ template <int T>
 __global__ void __launch_bounds__(32 * kDownW, 1) rows_moe_down_kernel(ExpertPool ex, const float* hh, const float* sho, RowSel sel,
                                                                           float* x, const uint32_t* tick, const uint32_t* sy) {
     pdl_trigger();
-    __shared__ Ring<kDownW, kUnitRows, 3> ring;
+    __shared__ WarpRing<3> ring[kDownW];
+    __shared__ InputRing<kUnitRows, 3> inputs;
     __shared__ RowUnit un[T * kTopK];
     __shared__ float gs[T * kTopK], gw[T * kTopK], ye[T * kTopK][8 * kDownW];
     const uint32_t now = load_now(tick) + 1;
@@ -979,17 +965,19 @@ __global__ void __launch_bounds__(32 * kDownW, 1) rows_moe_down_kernel(ExpertPoo
     wait_done(sy + kListed, now);
     if (t < T * kTopK) gw[t] = sel.wts[t];
     const int units = stage_units(sel, ex.down, un, gs);
-    const DownJob job{ex, un, reinterpret_cast<const float4*>(hh), static_cast<int>(blockIdx.x) * kDownW, units};
-    Stream<kInter, DownJob, kDownW, kUnitRows, 3> f(job, ring);
+    const DownJob job{ex, un, reinterpret_cast<const float4*>(hh), group, units};
+    BlockRows<kInter, DownJob, kDownW, kUnitRows, 3> x4(job, inputs);
+    RowFeed<kInter, const DownJob, 3> f(job, lane, ring[warp]);
+    x4.init();
     f.start();
     pdl_wait();
-    f.start_x();
+    x4.start();
     const bool tiny = load_now(sy + kTinyExpert) == now;
 #pragma unroll 1
     for (int i = 0; i < units; ++i) {
         const RowUnit q = un[i];
         float v[kUnitRows];
-        run_unit(f, i, q.n, tiny, v);
+        run_unit(f, x4, q.n, tiny, v);
         if (holds)
 #pragma unroll
             for (int j = 0; j < kUnitRows; ++j)
@@ -1020,6 +1008,18 @@ void with_rows(int rows, const F& f) {
     case 7: return f(std::integral_constant<int, 7>{});
     case 8: return f(std::integral_constant<int, 8>{});
     }
+}
+template <bool Gated>
+void launch_out(const R8& w, int rows, const float* in, const float* gate, const float* norm_w, float* xs, float* x,
+                const RowSync& sync, int layer, cudaStream_t s) {
+    with_rows(rows, [&](auto t) {
+        constexpr int T = decltype(t)::value;
+        const auto launch = [&](auto kernel) {
+            launch_pdl(kernel, dim3(2 * T + kOutBlocks), kRT, 0, s, dev(w), w.rest, in, gate, norm_w, xs, x, sync.tick(), sync.layer(layer));
+        };
+        if (w.rest) launch(rows_out_kernel<T, Gated, true>);
+        else launch(rows_out_kernel<T, Gated, false>);
+    });
 }
 
 }  // namespace
@@ -1056,10 +1056,7 @@ void rows_ssm(const MambaW& m, int rows, const float* log, const StepIn* in, flo
 }
 void rows_out_proj(const R8& w, const MambaW& m, int rows, const float* y, const float* zs, float* xs, float* x,
                    const RowSync& sync, int layer, cudaStream_t s) {
-    with_rows(rows, [&](auto t) {
-        launch_pdl(rows_out_kernel<t(), true>, dim3(2 * rows + kOutBlocks), kRT, 0, s, dev(w), y, zs, m.norm_w, xs, x, sync.tick(),
-                   sync.layer(layer));
-    });
+    launch_out<true>(w, rows, y, zs, m.norm_w, xs, x, sync, layer, s);
 }
 void rows_qkv(const R8& w, const float* norm, int rows, const float* x, float* xs, float* qkv, const RowSync& sync, int layer,
               cudaStream_t s) {
@@ -1069,10 +1066,7 @@ void rows_qkv(const R8& w, const float* norm, int rows, const float* x, float* x
     });
 }
 void rows_o_proj(const R8& w, int rows, const float* in, float* xs, float* x, const RowSync& sync, int layer, cudaStream_t s) {
-    with_rows(rows, [&](auto t) {
-        launch_pdl(rows_out_kernel<t(), false>, dim3(2 * rows + kOutBlocks), kRT, 0, s, dev(w), in, nullptr, nullptr, xs, x,
-                   sync.tick(), sync.layer(layer));
-    });
+    launch_out<false>(w, rows, in, nullptr, nullptr, xs, x, sync, layer, s);
 }
 void rows_moe_start(const uint16_t* router, const R8& sh_up, const float* norm, int rows, const float* x, float* xs,
                     float* rlog, float* shh, const RowSync& sync, int layer, cudaStream_t s) {
@@ -1085,8 +1079,9 @@ void rows_moe_up(const float* rlog, const float* bias, const int16_t* gpu_slot, 
                  const R8& sh_down, const float* shh, float* hh, float* sho, const RowSel& sel, const RowSync& sync, int layer,
                  cudaStream_t s) {
     with_rows(rows, [&](auto t) {
-        launch_pdl(rows_moe_up_kernel<t()>, dim3(rows + kUpBlocks + kShDownBlocks), kRT, 0, s, rlog, bias, gpu_slot, ex, xs,
-                   dev(sh_down), shh, hh, sho, sel, sync.tick(), sync.layer(layer));
+        launch_pdl(rows_moe_choose_kernel<t()>, dim3(rows + kShDownBlocks), kRT, 0, s, rlog, bias, gpu_slot, dev(sh_down), shh, sho,
+                   sel, sync.tick(), sync.layer(layer));
+        launch_pdl(rows_moe_up_kernel<t()>, dim3(kUpBlocks), 32 * kUpW, 0, s, ex, xs, hh, sel, sync.tick(), sync.layer(layer));
     });
 }
 void rows_moe_down(const ExpertPool& ex, int rows, const float* hh, const float* sho, const RowSel& sel, float* x,

@@ -27,7 +27,7 @@ F32 = np.float32
 DEFAULT_OUT = "cascade3-golden"   # in the current folder
 DEFAULT_ENGINE = "logitsA.bin"   # what cascade3_nh_run writes for prompt A
 CLASSES = list(R.DENSE_CLASSES)
-EIGHT_BIT = ("fp8_row", "int8_row", "mxfp8")
+EIGHT_BIT = ("fp8_row", "int8_row", "mxfp8", "nvfp4x2")
 
 
 def study_configs(which):
@@ -74,7 +74,7 @@ def class_bytes(m):
         out[cls] = {"elements": elems, "matrices": mats, "rows": rows, "bytes_bf16": 2 * elems,
                     "bytes_nvfp4": elems // 2 + elems // 16 + 4 * mats,
                     "bytes_fp8_row": elems + 4 * rows, "bytes_int8_row": elems + 4 * rows,
-                    "bytes_mxfp8": elems + elems // 32}
+                    "bytes_mxfp8": elems + elems // 32, "bytes_nvfp4x2": elems + elems // 16 + 4 * mats}
     return out
 
 

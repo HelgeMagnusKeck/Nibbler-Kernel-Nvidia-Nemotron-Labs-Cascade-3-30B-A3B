@@ -1,4 +1,4 @@
-// dflash_spec_tests.cpp - nh_dflash_spec_tests: the drafter must not change what the model writes. A rewrite
+// dflash_spec_tests.cpp - nh_dflash_spec_tests [dspark]: the drafter must not change what the model writes. A rewrite
 // (tests/nh/spec/rewrite.ids) token for token as plain decode, as nh_spec_tests asks of prompt lookup; new code
 // (newcode.ids) too, and as the same drafts give without the drafter; the same after a restored snapshot, after its K
 // and V came back from system RAM, for a prompt read in two calls and with a sampler. Needs the checkpoint and the drafter's folder (tests/devdirs.h); about 30 s.
@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -104,10 +105,11 @@ std::vector<int32_t> read_ids(const std::string& path) {
 
 }  // namespace
 
-int main() {
-    const std::string drafter = model::dev_drafter_dir();
+int main(int argc, char** argv) {
+    const bool dspark = argc > 1 && std::strcmp(argv[1], "dspark") == 0;
+    const std::string drafter = dspark ? model::dev_dspark_dir() : model::dev_drafter_dir();
     if (!std::filesystem::exists(std::filesystem::path(drafter) / "config.json")) {
-        std::printf("FAIL  no drafter in %s, set NIBBLER_DRAFTER_DIR\n", drafter.c_str());
+        std::printf("FAIL  no drafter in %s, set %s\n", drafter.c_str(), dspark ? "NIBBLER_DSPARK_DIR" : "NIBBLER_DRAFTER_DIR");
         return 1;
     }
     std::string path = __FILE__;
@@ -115,6 +117,7 @@ int main() {
     const std::vector<int32_t> rewrite = read_ids(path + "../spec/rewrite.ids"), code = read_ids(path + "newcode.ids");
     nh::ModelOptions opt;
     opt.dir = model::dev_model_dir();
+    opt.out8 = model::dev_outputs_8bit();
     opt.draft_model = drafter;
     opt.max_ctx = 8192;
     opt.adapt_spares = 0;             // as in nh_spec_tests: where an expert runs must not differ between the runs
@@ -246,8 +249,11 @@ int main() {
         int same = 0;
         float apart = 0.0f;
         for (int i = 0; i < nh::df::kDDrafts; ++i) same += seen[0].token[i] == seen[1].token[i], apart = std::max(apart, std::abs(seen[0].p[i] - seen[1].p[i]));
-        check(same == nh::df::kDDrafts && apart < 0.005f, std::format("a pass after 64 waiting rows and a step of {}: {} of {} drafts as after steps of 8, "
-                                                                     "their chances at most {:.4f} apart (0.005)", most, same, nh::df::kDDrafts, apart));
+        // Wide steps round the hidden states differently. DSpark, less sure of this text, shows it: 0.016 after a step of 16
+        // rows too, which leaves no row waiting too long.
+        const float limit = dspark ? 0.03f : 0.005f;
+        check(same == nh::df::kDDrafts && apart < limit, std::format("a pass after 64 waiting rows and a step of {}: {} of {} drafts as after steps of 8, "
+                                                                     "their chances at most {:.4f} apart ({})", most, same, nh::df::kDDrafts, apart, limit));
     }
 
     // A sampler: a draft stays only where the sampler drew it. The N1X's verify steps draw once per kept row, so a seed

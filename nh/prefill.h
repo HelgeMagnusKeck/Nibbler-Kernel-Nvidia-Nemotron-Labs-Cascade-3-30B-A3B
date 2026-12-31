@@ -34,7 +34,8 @@ void rmsnorm_rows_n4(const float* x, const float* w, int n, uint8_t* q, uint8_t*
 // rmsnorm_rows_n4 and the router on the rows it holds: logits as router_rows_x writes them.
 void rmsnorm_router_rows_n4(const float* x, const float* w, const uint16_t* router, int n, uint8_t* q, uint8_t* sc, float* logits,
                             cudaStream_t s, int terms = 2);
-// mamba_conv_rows and mamba_ssd_rows in one: the same y, states, B and C; the x part of xbc holds only y.
+// mamba_conv_rows and mamba_ssd_rows in one: the same y and states. xbc holds only y; its B and C columns are used on the
+// way and hold nothing afterwards. The launches of one stream only, and never two streams at once: its blocks wait for each other.
 void mamba_conv_ssd_rows(const MambaW& w, const __half* zx, const float* dt, int ldt, int n, float* conv_state, __half* xbc,
                          float* ssm_state, cudaStream_t s);
 void gated_norm_rows_n4(const MambaW& w, const __half* zx, const __half* xbc, int n, uint8_t* q, uint8_t* sc, cudaStream_t s);

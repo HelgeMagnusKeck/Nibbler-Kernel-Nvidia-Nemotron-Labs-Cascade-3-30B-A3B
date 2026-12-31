@@ -26,12 +26,16 @@
 #include <thread>
 
 #include "sdk/json/json.h"
+#include "sdk/nvidia/device.h"
 #include "model/model.h"
 #include "engine/log.h"
 #include "nh/cpu_moe.h"
 #include "nh/dflash/dflash.h"
 #include "nh/kernels.h"
 #include "nh/machine.h"
+#ifdef CASCADE3_N1X
+#include "nh/kv_memory.h"
+#endif
 #include "nh/prefill.h"
 #include "nh/prefill_run.h"
 #include "nh/quant.h"
@@ -233,6 +237,40 @@ struct Model::Impl {
         return {{b(kc), kKVDim * 2}, {b(vc), kKVDim * 2}};
     }
     int position = 0;
+#ifdef CASCADE3_N1X
+    std::unique_ptr<KvMemory> kv_mem;       // opt.kv_on_demand: what lies under k8 .. vs or kc, vc
+#endif
+#ifdef CASCADE3_N1X
+    // What conversations may take, now that everything else is there: the rest of the GPU's own memory. Windows would lend
+    // more, which the GPU reads more slowly. A quarter of a GiB for graphs made later, and where GPU and programs share one
+    // memory 4 GiB for those and the snapshots.
+    uint64_t left_for_kv() const {
+        uint64_t left = 0, keep = (static_cast<uint64_t>(opt.reserve_mib) + 256) << 20;
+#ifdef _WIN32
+        const uint64_t share = gpu::device().share_bytes;
+        if (const auto used = gpu::share_used(); used && *used < share) left = share - *used;
+#else
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) left = free_b;
+        if (!sys::under_wsl()) left = std::max<uint64_t>(left, sys::ram_available()), keep += uint64_t(4) << 30;
+#endif
+        left = left > keep ? left - keep : 0;
+        if (const char* v = std::getenv("CASCADE3_KV_LIMIT_MIB")) left = std::min(left, static_cast<uint64_t>(std::atoll(v)) << 20);   // for tests
+        return left;
+    }
+#endif
+    // Memory for positions of a slot, before anything writes there.
+    Result<void> room([[maybe_unused]] int slot, [[maybe_unused]] int upto) {
+#ifdef CASCADE3_N1X
+        if (kv_mem) {
+            auto ok = kv_mem->grow(std::max(slot, 0), upto);
+            if (!ok) return std::unexpected(ok.error());
+            if (!*ok) return fail("no memory for {} tokens of a conversation: {:.1f} of {:.1f} GiB for conversations are taken", upto,
+                                  static_cast<double>(kv_mem->mapped()) / (1u << 30), static_cast<double>(kv_mem->limit()) / (1u << 30));
+        }
+#endif
+        return {};
+    }
 
     // attention layer s's cache
     KvLayer kv_layer(int s) const {
@@ -520,8 +558,8 @@ struct Model::Impl {
         return {};
     }
 
-    // BF16 [n][k] (one or several tensors stacked by rows) -> R8 on the GPU.
-    Result<R8> dense(std::initializer_list<std::pair<const char*, int>> parts, int k, uint8_t* staging) {
+    // BF16 [n][k] (one or several tensors stacked by rows) -> R8 on the GPU; eight: one tensor, in 8 bits.
+    Result<R8> dense(std::initializer_list<std::pair<const char*, int>> parts, int k, uint8_t* staging, bool eight = false) {
         int n = 0;
         std::vector<const uint16_t*> src;
         std::vector<int> rows;
@@ -558,10 +596,12 @@ struct Model::Impl {
         // quantise into the pinned staging buffer: stacked parts written at their row offset
         uint8_t* snib = staging;
         uint8_t* sscl = staging + r8_nib_bytes(n, k);
+        uint8_t* srest = staging + r8_bytes(n, k);
         const int groups = n / 8;
         const int chunk = 16;   // row groups per work item
         parallel_for((groups + chunk - 1) / chunk, [&](int i) {
             const int g0 = i * chunk, g1 = std::min(groups, g0 + chunk);
+            if (eight) return quant_bf16_r8x2(src[0], k, gs, g0 * 8, g1 * 8, snib, sscl, srest);
             int base = 0;
             for (size_t pi = 0; pi < src.size(); ++pi) {
                 const int r0 = std::max(g0 * 8, base), r1 = std::min(g1 * 8, base + rows[pi]);
@@ -578,12 +618,14 @@ struct Model::Impl {
         m.n = n;
         m.k = k;
         m.gscale = gs;
-        uint8_t* d = walloc(r8_bytes(n, k));
+        const uint64_t bytes = eight ? r8x2_bytes(n, k) : r8_bytes(n, k);
+        uint8_t* d = walloc(bytes);
         if (!d) return fail("out of GPU memory for a {}x{} matrix", n, k);
-        CK(cudaMemcpy(d, staging, r8_bytes(n, k), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d, staging, bytes, cudaMemcpyHostToDevice));
         m.nib = d;
         m.scl = d + r8_nib_bytes(n, k);
-        rep.gpu_bytes += r8_bytes(n, k);
+        if (eight) m.rest = d + r8_bytes(n, k);
+        rep.gpu_bytes += bytes;
         return m;
     }
 
@@ -652,6 +694,7 @@ struct Model::Impl {
     Result<void> load(const uint64_t* plan_free = nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
         opt.slots = kRowSteps ? std::clamp(opt.slots, 1, kMaxSlots) : 1;
+        opt.kv_on_demand &= kRowSteps;
         auto idx = model::TensorIndex::open(opt.dir);
         if (!idx) return fail_with("reading the checkpoint", idx.error());
         index = std::move(*idx);
@@ -666,7 +709,9 @@ struct Model::Impl {
             CK(cudaEventCreateWithFlags(&sjoin, cudaEventDisableTiming));
         }
         if (!opt.draft_model.empty()) {   // before the experts share out what is free
-            mem.drafter = DFlash::gpu_bytes(opt.slots), mem.drafter_pinned = DFlash::host_bytes();
+            const auto form = DFlash::check(opt.draft_model);
+            if (!form) return fail_with("the draft model", form.error());
+            mem.drafter = DFlash::gpu_bytes(*form, opt.slots), mem.drafter_pinned = DFlash::host_bytes(*form);
             free_b -= std::min<size_t>(free_b, mem.drafter);
             if (!plan_free) {
                 auto d = DFlash::load(opt.draft_model, stream, opt.slots);
@@ -774,11 +819,22 @@ struct Model::Impl {
             work += (bufs[i].bytes + 255) & ~uint64_t(255);
             if (i >= kv_from) mem.kv += (bufs[i].bytes + 255) & ~uint64_t(255);
         }
+        std::vector<size_t> kv_rows;   // on demand: the arrays apart from the block, and one whole conversation has to fit
+        uint64_t demand = 0;
+        if (opt.kv_on_demand) {
+            for (size_t i = kv_from; i < bufs.size(); ++i) kv_rows.push_back(bufs[i].bytes / kv_pos);
+            demand = mem.kv / slots;
+            mem.kv = demand;
+            work = 0;
+            for (size_t i = 0; i < kv_from; ++i) work += (bufs[i].bytes + 255) & ~uint64_t(255);
+            work += demand;   // out again below: wsize
+        }
 
         // the dense weights' size
         uint64_t dense_bytes = 0;
-        dense_bytes += kMambaLayers * (r8_bytes(kMInProj, kHidden) + r8_bytes(kHidden, kMInner));
-        dense_bytes += kAttnLayers * (r8_bytes(kQKV, kHidden) + r8_bytes(kHidden, kQDim));
+        const auto out_bytes = [&](int n, int k) { return opt.out8 ? r8x2_bytes(n, k) : r8_bytes(n, k); };
+        dense_bytes += kMambaLayers * (r8_bytes(kMInProj, kHidden) + out_bytes(kHidden, kMInner));
+        dense_bytes += kAttnLayers * (r8_bytes(kQKV, kHidden) + out_bytes(kHidden, kQDim));
         dense_bytes += kMoeLayers * (r8_bytes(kSharedInter, kHidden) + r8_bytes(kHidden, kSharedInter));
         dense_bytes += r8_bytes(kVocab, kHidden);
         uint64_t small = static_cast<uint64_t>(kLayers) * kHidden * 4 + kHidden * 4;
@@ -837,16 +893,17 @@ struct Model::Impl {
         cores = kHasCorePool || can_hold0 < kMoeLayers * kExperts;   // the pool's kernels take a job for granted (kernels.cu)
         if constexpr (!kHasCorePool) {
             if (cores) {
+                const char* less = opt.slots > 1 && !opt.kv_on_demand ? ", fewer --slots or --kv-on-demand" : "";
 #ifdef _WIN32
                 mem.error = std::format("the GPU has room for {} of the {} routed experts ({} MiB free): this build needs "
                                         "all of them there. Raise the GPU's share of the memory (NVIDIA app), close "
-                                        "programs that use the GPU, or take a smaller --context",
-                                        can_hold0, kMoeLayers * kExperts, free_b >> 20);
+                                        "programs that use the GPU, or take a smaller --context{}",
+                                        can_hold0, kMoeLayers * kExperts, free_b >> 20, less);
 #else
                 mem.error = std::format("the GPU has room for {} of the {} routed experts ({} MiB free): this build needs "
                                         "all of them there. Close programs that hold much memory (on the DGX Spark the GPU "
-                                        "and the programs share it), or take a smaller --context",
-                                        can_hold0, kMoeLayers * kExperts, free_b >> 20);
+                                        "and the programs share it), or take a smaller --context{}",
+                                        can_hold0, kMoeLayers * kExperts, free_b >> 20, less);
 #endif
                 if (!plan_free) return fail("{}", mem.error);
                 can_hold0 = kMoeLayers * kExperts;   // the plan goes on with what it would take
@@ -890,13 +947,13 @@ struct Model::Impl {
         rep.hot_share = total_choices > 0 ? hot_choices / total_choices : 0.0;
 
         constexpr uint64_t kBlock = (kExpertBytes + 512 + 255) & ~uint64_t(255);
-        wsize = fixed + static_cast<uint64_t>(n_hot + n_spare) * kBlock;
+        wsize = fixed - demand + static_cast<uint64_t>(n_hot + n_spare) * kBlock;
         mem.experts = static_cast<uint64_t>(n_hot + n_spare) * kBlock;
         mem.states = slots * (kConvStateBytes + kSsmStateBytes);
         mem.prompt = (prefill_bytes + 255) & ~uint64_t(255);
         mem.work = work - mem.kv - mem.states;
         mem.dense = fixed - work - mem.prompt;
-        mem.device = wsize + mem.drafter;
+        mem.device = wsize + demand + mem.drafter;
         mem.reserve = reserve;
         mem.least = mem.drafter + fixed + (kHasCorePool ? 0 : static_cast<uint64_t>(kMoeLayers) * kExperts * kBlock);
         mem.gpu_experts = n_hot;
@@ -924,10 +981,18 @@ struct Model::Impl {
         }
 #endif
         CK(cudaMalloc(&wblock, wsize));
-        for (const auto& b : bufs) {
-            *b.p = walloc(b.bytes);
-            if (!*b.p) return fail("work buffer allocation");
+        for (size_t i = 0; i < (demand > 0 ? kv_from : bufs.size()); ++i) {
+            *bufs[i].p = walloc(bufs[i].bytes);
+            if (!*bufs[i].p) return fail("work buffer allocation");
         }
+#ifdef CASCADE3_N1X
+        if (demand > 0) {
+            auto k = KvMemory::create(kv_rows, opt.slots, kAttnLayers, opt.max_ctx, stream);
+            if (!k) return std::unexpected(k.error());
+            kv_mem = std::move(*k);
+            for (size_t i = 0; i < kv_rows.size(); ++i) *bufs[kv_from + i].p = kv_mem->array(i);
+        }
+#endif
         CK(cudaMemset(wblock, 0, wused));
         if (prefill_bytes) {
             prefill_mem = walloc(prefill_bytes);
@@ -955,7 +1020,7 @@ struct Model::Impl {
                 if (!a) return std::unexpected(a.error());
                 L.in_proj = *a;
                 pfx(name, "out_proj.weight");
-                auto b = dense({{name, kHidden}}, kMInner, staging);
+                auto b = dense({{name, kHidden}}, kMInner, staging, opt.out8);
                 if (!b) return std::unexpected(b.error());
                 L.out_proj = *b;
                 pfx(name, "conv1d.weight");
@@ -980,7 +1045,7 @@ struct Model::Impl {
                 if (!a) return std::unexpected(a.error());
                 L.qkv = *a;
                 pfx(name, "o_proj.weight");
-                auto b = dense({{name, kHidden}}, kQDim, staging);
+                auto b = dense({{name, kHidden}}, kQDim, staging, opt.out8);
                 if (!b) return std::unexpected(b.error());
                 L.o_proj = *b;
             } else {
@@ -1264,6 +1329,12 @@ struct Model::Impl {
 #endif
         if constexpr (kRowSteps)
             if (opt.slots > 1) FP4_TRY(build_batch());
+#ifdef CASCADE3_N1X
+        if (kv_mem) kv_mem->set_limit(std::getenv("CASCADE3_KV_LIMIT_MIB") ? left_for_kv() : std::max(left_for_kv(), kv_mem->bytes_for(opt.max_ctx)));
+        if (kv_mem && opt.verbose)
+            log_info("up to {:.1f} GiB for conversations, taken as they grow: {:.2f} million tokens", static_cast<double>(kv_mem->limit()) / (1u << 30),
+                     static_cast<double>(kv_mem->limit()) / mem.kv_position / 1e6);
+#endif
         rep.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (opt.verbose)
             log_info("loaded in {:.1f} s: GPU {:.2f} GB (hot experts {}, {:.0f} % of calibration choices; {} lent blocks), pinned RAM {:.2f} GB, {} core threads",
@@ -1829,9 +1900,9 @@ struct Model::Impl {
         if (what == "mamba in_proj") return kMambaLayers * static_cast<double>(r8_bytes(kMInProj, kHidden));
         // the states read, and written: every token, or by the chain every kStepWait-th
         if (what == "mamba step") return kMambaLayers * (chain ? 4.0 + 4.0 / kStepWait : 8.0) * kMInner * kMState;
-        if (what == "mamba out_proj") return kMambaLayers * static_cast<double>(r8_bytes(kHidden, kMInner));
+        if (what == "mamba out_proj") return kMambaLayers * static_cast<double>(opt.out8 ? r8x2_bytes(kHidden, kMInner) : r8_bytes(kHidden, kMInner));
         if (what == "attn qkv") return kAttnLayers * static_cast<double>(r8_bytes(kQKV, kHidden));
-        if (what == "attn o_proj") return kAttnLayers * static_cast<double>(r8_bytes(kHidden, kQDim));
+        if (what == "attn o_proj") return kAttnLayers * static_cast<double>(opt.out8 ? r8x2_bytes(kHidden, kQDim) : r8_bytes(kHidden, kQDim));
         if (what == "head") return static_cast<double>(r8_bytes(kVocab, kHidden));
         if (what == "moe router") return router_b;
         if (what == "moe start") return router_b + shared;
@@ -2444,6 +2515,7 @@ Result<void> Model::kv_save(int p0, int p1, uint8_t* host, bool wait) {
 Result<void> Model::kv_load(int p0, int p1, const uint8_t* host, bool wait) {
     Impl& m = *impl_;
     if (p0 < 0 || p1 < p0 || p1 > m.opt.max_ctx) return fail("kv_load: positions {} to {}", p0, p1);
+    FP4_TRY(m.room(m.slot_used, p1));
     const size_t n = static_cast<size_t>(p1 - p0);
     for (const Impl::KvPart& a : m.kv_parts())
         for (int l = 0; l < kAttnLayers; ++l, host += n * a.row)
@@ -2478,6 +2550,21 @@ Result<std::unique_ptr<Model>> Model::load(const ModelOptions& opt) {
 }
 
 int Model::slots() const { return impl_->opt.slots; }
+#ifdef CASCADE3_N1X
+Result<bool> Model::grow(int slot, int upto) { return impl_->kv_mem ? impl_->kv_mem->grow(slot, upto) : Result<bool>(true); }
+Result<void> Model::give_back(int slot, int upto) { return impl_->kv_mem ? impl_->kv_mem->shrink(slot, upto) : Result<void>{}; }
+bool Model::kv_on_demand() const { return impl_->kv_mem != nullptr; }
+uint64_t Model::kv_limit() const { return impl_->kv_mem ? impl_->kv_mem->limit() : 0; }
+uint64_t Model::kv_held(int slot) const { return impl_->kv_mem ? impl_->kv_mem->held(slot) : 0; }
+uint64_t Model::kv_bytes(int positions) const { return impl_->kv_mem ? impl_->kv_mem->bytes_for(positions) : 0; }
+#else
+Result<bool> Model::grow(int, int) { return true; }
+Result<void> Model::give_back(int, int) { return {}; }
+bool Model::kv_on_demand() const { return false; }
+uint64_t Model::kv_limit() const { return 0; }
+uint64_t Model::kv_held(int) const { return 0; }
+uint64_t Model::kv_bytes(int) const { return 0; }
+#endif
 Result<void> Model::use(int slot) { return impl_->use(slot); }
 
 Result<void> Model::batch(std::span<BatchPart> parts) {
@@ -2493,6 +2580,7 @@ Result<void> Model::batch(std::span<BatchPart> parts) {
             const int at = m.slot_batch->seq[p.slot].position;
             if (at < 1) return fail("slot {} has no sequence", p.slot);
             if (at + static_cast<int>(p.drafts.size()) + 2 >= m.opt.max_ctx) return fail("the context is full");
+            FP4_TRY(m.room(p.slot, at + static_cast<int>(p.drafts.size()) + 1));
         }
         FP4_TRY(m.slot_batch->step(parts));
         for (const BatchPart& p : parts) {
@@ -2522,6 +2610,7 @@ Result<void> Model::copy_from(int slot, int n) {
     Impl& m = *impl_;
     if (m.slot_used < 0 || slot < 0 || slot >= m.opt.slots || slot == m.slot_used || n < 0 || n > m.opt.max_ctx)
         return fail("copy_from slot {}, {} positions", slot, n);
+    FP4_TRY(m.room(m.slot_used, n));
     const auto by = static_cast<ptrdiff_t>(slot - m.slot_used);
     for (const Impl::KvPart& a : m.kv_parts())
         for (int l = 0; l < kAttnLayers; ++l) {
@@ -2602,6 +2691,7 @@ Result<int> Model::prefill(std::span<const int32_t> ids, [[maybe_unused]] int mo
     Impl& m = *impl_;
     if (ids.empty()) return fail("empty prompt");
     if (m.position + static_cast<int>(ids.size()) + 1 >= m.opt.max_ctx) return fail("the prompt does not fit the context");
+    FP4_TRY(m.room(m.slot_used, m.position + static_cast<int>(ids.size()) + 1));
     FP4_TRY(m.settle());
     FP4_TRY(m.commit());
     m.route_rows = 0;   // a prompt's choices are not decode's
@@ -2691,6 +2781,7 @@ Result<int> Model::prefill(std::span<const int32_t> ids, [[maybe_unused]] int mo
 Result<int> Model::step() {
     Impl& m = *impl_;
     if (m.position + 2 >= m.opt.max_ctx) return fail("the context is full");
+    FP4_TRY(m.room(m.slot_used, m.position + 1));
     FP4_TRY(m.commit());
     m.swap_tick();
     m.wake_cores();
@@ -2714,6 +2805,7 @@ Result<void> Model::verify(std::span<const int32_t> drafts, std::vector<int32_t>
     if (!m.runner) return fail("verify needs the prompt path");
     if (k < 1 || k >= most_rows()) return fail("verify {} drafts (1 .. {})", k, most_rows() - 1);
     if (m.position + k + 2 >= m.opt.max_ctx) return fail("the context is full");
+    FP4_TRY(m.room(m.slot_used, m.position + k + 1));
 #ifdef CASCADE3_N1X
     const bool rows = m.chain && k + 1 <= kMaxRows;   // rows.cu's chain takes the waiting tokens itself, but not verify.cu's
 #else
@@ -2806,6 +2898,7 @@ int Model::most_rows() const {
 }
 
 bool Model::has_drafter() const { return impl_->drafter != nullptr; }
+df::Form Model::drafter_form() const { return impl_->drafter ? impl_->drafter->form() : df::Form::dflash2; }
 Result<void> Model::draft([[maybe_unused]] std::span<const int> slots, [[maybe_unused]] std::span<df::Out> out) {
     if constexpr (kRowSteps) {
         Impl& m = *impl_;
@@ -2924,6 +3017,24 @@ Result<void> Model::taps(std::span<const int32_t> ids, std::span<const int> laye
     m.position = n;
     cudaFree(buf);
     CK(e);
+    return {};
+}
+
+Result<void> Model::prompt_taps(std::span<const int32_t> ids, std::vector<uint16_t>& out) {
+    Impl& m = *impl_;
+    const int n = static_cast<int>(ids.size());
+    if (!m.drafter || !m.runner || n < m.opt.prefill_min) return fail("prompt taps: a draft model, the prompt path and {} ids are needed", m.opt.prefill_min);
+    FP4_TRY(reset());
+    out.resize(static_cast<size_t>(df::kDTaps) * n * kHidden);
+    uint16_t* buf = nullptr;
+    CK(cudaMalloc(&buf, out.size() * 2));
+    m.drafter->record(buf, n);
+    const auto read = prefill(ids);
+    m.drafter->record(nullptr, 0);
+    const cudaError_t e = read ? cudaMemcpy(out.data(), buf, out.size() * 2, cudaMemcpyDeviceToHost) : cudaSuccess;
+    cudaFree(buf);
+    CK(e);
+    if (!read) return std::unexpected(read.error());
     return {};
 }
 

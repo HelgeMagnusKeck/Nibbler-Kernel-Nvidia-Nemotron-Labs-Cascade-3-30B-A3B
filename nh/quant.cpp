@@ -65,6 +65,11 @@ uint8_t f32_to_e2m1(float v) {
     return c;
 }
 
+uint16_t f32_to_bf16(float v) {
+    const uint32_t u = std::bit_cast<uint32_t>(v);
+    return static_cast<uint16_t>((u + 0x7fff + ((u >> 16) & 1)) >> 16);
+}
+
 float bf16_to_f32(uint16_t b) { return std::bit_cast<float>(static_cast<uint32_t>(b) << 16); }
 
 void repack_nvfp4_r8(const uint8_t* nib, const uint8_t* scl, int n, int k, uint8_t* out_nib, uint8_t* out_scl) {
@@ -115,6 +120,78 @@ void quant_bf16_r8(const uint16_t* w, int n, int k, float gscale, int r0, int r1
             for (int c = 0; c < 4; ++c)
                 for (int j = 0; j < 16; ++j)
                     o[16 * c + j] = static_cast<uint8_t>(codes[j >> 2][4 * c + (j & 3)] | (codes[4 + (j >> 2)][4 * c + (j & 3)] << 4));
+        }
+}
+
+namespace {
+
+// The two codes whose sum c1 + kR8Rest * c2 is nearest to a value, for values in steps of 1 / kSteps: finer than the
+// distance of two sums (1/14 at least), so what the step loses is little beside it.
+constexpr int kSteps = 512, kRange = 8;
+struct Pairs {
+    std::array<uint8_t, 2 * kRange * kSteps> code;   // c1 | c2 << 4
+    std::array<float, 2 * kRange * kSteps> value;
+    Pairs() {
+        for (int i = 0; i < static_cast<int>(code.size()); ++i) {
+            const float v = (static_cast<float>(i) + 0.5f) / kSteps - kRange;
+            float best = 1e9f, rest = 1e9f;
+            for (int a = 0; a < 16; ++a)
+                for (int b = 0; b < 16; ++b) {
+                    if (a == 8 || b == 8) continue;   // -0
+                    const float r = std::fabs(e2m1_to_f32(static_cast<uint8_t>(b)));
+                    const float s = e2m1_to_f32(static_cast<uint8_t>(a)) + kR8Rest * e2m1_to_f32(static_cast<uint8_t>(b));
+                    const float d = std::fabs(v - s);
+                    if (d > best + 1e-5f || (d > best - 1e-5f && r >= rest)) continue;   // of equal sums the smallest second part
+                    best = d, rest = r;
+                    code[i] = static_cast<uint8_t>(a | b << 4);
+                    value[i] = s;
+                }
+        }
+    }
+};
+
+}  // namespace
+
+void quant_bf16_r8x2(const uint16_t* w, int k, float gscale, int r0, int r1, uint8_t* out_nib, uint8_t* out_scl,
+                     uint8_t* out_rest) {
+    static const Pairs pairs;
+    const int kb = k / 16;
+    for (int g = r0 / 8; g < r1 / 8; ++g)
+        for (int b = 0; b < kb; ++b) {
+            uint8_t codes[8][16] = {};
+            uint8_t* s = out_scl + (static_cast<size_t>(g) * kb + b) * kR8Scales;
+            for (int r = 0; r < 8; ++r) {
+                const uint16_t* src = w + static_cast<size_t>(8 * g + r) * k + 16 * b;
+                float v[16], amax = 0;
+                for (int i = 0; i < 16; ++i) v[i] = bf16_to_f32(src[i]), amax = std::max(amax, std::fabs(v[i]));
+                s[r] = 0;
+                if (!(amax > 0)) continue;
+                const int fits = f32_to_e4m3(amax / (6.0f + 6.0f * kR8Rest) / gscale);
+                float least = 1e30f;
+                for (int c = std::max(1, fits - 2); c <= std::min(0x7e, fits + 2); ++c) {
+                    const float scale = e4m3_to_f32(static_cast<uint8_t>(c)) * gscale, inv = 1.0f / scale;
+                    int at[16];
+                    float error = 0;
+                    for (int i = 0; i < 16; ++i) {
+                        const float q = std::clamp(v[i] * inv + kRange, 0.0f, 2.0f * kRange - 0.001f);
+                        at[i] = static_cast<int>(q * kSteps);
+                        const float d = pairs.value[at[i]] * scale - v[i];
+                        error += d * d;
+                    }
+                    if (error >= least) continue;
+                    least = error;
+                    s[r] = static_cast<uint8_t>(c);
+                    for (int i = 0; i < 16; ++i) codes[r][i] = pairs.code[at[i]];
+                }
+            }
+            uint8_t* o = out_nib + (static_cast<size_t>(g) * kb + b) * kR8Block;
+            uint8_t* p = out_rest + (static_cast<size_t>(g) * kb + b) * kR8Block;
+            for (int c = 0; c < 4; ++c)
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t lo = codes[j >> 2][4 * c + (j & 3)], hi = codes[4 + (j >> 2)][4 * c + (j & 3)];
+                    o[16 * c + j] = static_cast<uint8_t>((lo & 15) | (hi << 4));
+                    p[16 * c + j] = static_cast<uint8_t>((lo >> 4) | (hi & 0xf0));
+                }
         }
 }
 

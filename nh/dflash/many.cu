@@ -10,8 +10,10 @@ namespace fp4::nh::df {
 
 namespace {
 
-constexpr uint64_t kSlotRings = kDLayers * kDRingHalves;        // from one slot's rings to the next one's
-constexpr size_t kBlockPart = static_cast<size_t>(kDSplits) * kKVHeads * kDBlock * kDPart;
+template <Form f>
+constexpr uint64_t kSlotRings = kSizes<f>.layers * kDRingHalves;   // from one slot's rings to the next one's
+template <Form f>
+constexpr size_t kBlockPart = static_cast<size_t>(kSizes<f>.splits()) * kKVHeads * kDBlock * kDPart;
 
 // ------------------------------------------------------------------------------------------------ the product
 // prod8_kernel with S blocks of 8 token rows: a chunk of weights, decoded once, is multiplied with each of them.
@@ -25,6 +27,7 @@ struct M8 {
     int ldx = 0;
     const ManyTab* tab = nullptr;   // the tap cells of the commits instead of rows 0 ..
     uint16_t* x2 = nullptr;
+    float up = 0;                // the gate product: the second factor's matrix scale
 };
 
 template <To kTo, int S>
@@ -62,28 +65,21 @@ __global__ void __launch_bounds__(256) many_prod_kernel(const M8 p) {
         uint2 xv[S];
 #pragma unroll
         for (int i = 0; i < S; ++i) xv[i] = __ldg(px[i] + 4 * b);
-        const uint32_t words[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {   // the weights as prod8_kernel makes them
-            const uint32_t sel = 0x4040u + j * 0x0101u;
-            const uint32_t slo = hmul2(prmt(s.x, 0, sel) << 7, 0x74007400u), shi = hmul2(prmt(s.y, 0, sel) << 7, 0x74007400u);
-            const uint32_t t0 = prmt(words[j], 0, 0x4140), t1 = prmt(words[j], 0, 0x4342);
-            const uint32_t l0 = hmul2(((t0 << 12) & 0x80008000u) | ((t0 << 9) & 0x0E000E00u), slo);
-            const uint32_t l1 = hmul2(((t1 << 12) & 0x80008000u) | ((t1 << 9) & 0x0E000E00u), slo);
-            const uint32_t h0 = hmul2(((t0 << 8) & 0x80008000u) | ((t0 << 5) & 0x0E000E00u), shi);
-            const uint32_t h1 = hmul2(((t1 << 8) & 0x80008000u) | ((t1 << 5) & 0x0E000E00u), shi);
+        for (int j = 0; j < 4; ++j) {
+            uint32_t l0, h0, l1, h1;
+            r8_words(word(v, j), s, j, l0, h0, l1, h1);
 #pragma unroll
             for (int i = 0; i < S; ++i) mma(acc[i][j], l0, h0, l1, h1, xv[i].x, xv[i].y);
         }
     }
-    const float gs = m.gscale * 256.0f;
     // entry [lane (g, c)][4 j + 2 h + e]: output 8 g + j + 4 h, row 2 c + e
-    auto sum = [&](int gg, int r, int j, int h) {
+    auto sum = [&](int gg, int r, int j, int h, float gscale) {
         const int l = 4 * gg + (r >> 1), e = 4 * j + 2 * h + (r & 1);
         float v = 0.0f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) v += part[i][l][e];
-        return v * gs;
+        return v * (gscale * 256.0f);
     };
 #pragma unroll
     for (int i = 0; i < S; ++i) {   // one block's sums after the other, in the same shared memory
@@ -98,11 +94,12 @@ __global__ void __launch_bounds__(256) many_prod_kernel(const M8 p) {
             for (int u = 0; u < 2; ++u) {
                 const int v = 256 * u + tid, o = v & 63, r = v >> 6;
                 if (group0 + (o >> 3) < ng)
-                    m.y[static_cast<size_t>((split * S + i) * 8 + r) * m.ldy + group0 * 8 + o] = sum(o >> 3, r, o & 3, (o >> 2) & 1);
+                    m.y[static_cast<size_t>((split * S + i) * 8 + r) * m.ldy + group0 * 8 + o] = sum(o >> 3, r, o & 3, (o >> 2) & 1, m.gscale);
             }
         } else {
             const int o = lane, r = w;   // 32 pairs a row: groups 2i (gate) and 2i + 1 (up)
-            const float gv = sum(2 * (o >> 3), r, o & 3, (o >> 2) & 1), uv = sum(2 * (o >> 3) + 1, r, o & 3, (o >> 2) & 1);
+            const float gv = sum(2 * (o >> 3), r, o & 3, (o >> 2) & 1, m.gscale);
+            const float uv = sum(2 * (o >> 3) + 1, r, o & 3, (o >> 2) & 1, p.up);
             p.x2[static_cast<size_t>(8 * i + r) * m.ldy + group0 * 4 + o] = half_bits(gv / (1.0f + expf(-gv)) * uv);
         }
     }
@@ -202,7 +199,7 @@ __global__ void __launch_bounds__(32) many_heads_block_kernel(const Heads h, con
     const int r = blockIdx.x, u = blockIdx.y, slot = tab->slot[r >> 3], pos = tab->ctl[r >> 3].p + (r & 7);
     if (slot < 0) return;
     if (u < kQHeads) head_out(h.q + r * kQDim + u * kHeadDim, h.qn, pos, h.freq, nrm, h.qo + r * kQDim + u * kHeadDim);
-    else to_ring(h, h.kv + static_cast<size_t>(r) * h.ldkv, h.kn, pos, u - kQHeads, nrm, h.ring + slot * kSlotRings);
+    else to_ring(h, h.kv + static_cast<size_t>(r) * h.ldkv, h.kn, pos, u - kQHeads, nrm, h.ring + slot * h.slot_rings);
 }
 // grid (rows, layers * 2)
 __global__ void __launch_bounds__(32) many_heads_context_kernel(const Heads h, const ManyTab* __restrict__ tab) {
@@ -212,28 +209,32 @@ __global__ void __launch_bounds__(32) many_heads_context_kernel(const Heads h, c
     const int pos = c.first + (r & 7);
     if (slot < 0 || pos < 0 || pos < c.from) return;   // idle, or committed already
     to_ring(h, h.kv + static_cast<size_t>(r) * h.ldkv + l * kDKv, h.kn + l * kHeadDim, pos, blockIdx.y & 1, nrm,
-            h.ring + slot * kSlotRings + l * kDRingHalves);
+            h.ring + slot * h.slot_rings + l * kDRingHalves);
 }
 // grid (ranges, KV heads, blocks)
+template <Form kForm>
 __global__ void __launch_bounds__(kDBlock * 32) many_attend_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ ring,
                                                                    const ManyTab* __restrict__ tab, float* __restrict__ part) {
     const int b = blockIdx.z, slot = tab->slot[b];
     if (slot < 0) return;
-    attend_body(q + static_cast<size_t>(b) * kDBlock * kQDim, ring + slot * kSlotRings, tab->ctl + b, part + b * kBlockPart, blockIdx.x, blockIdx.y);
+    attend_body<kForm>(q + static_cast<size_t>(b) * kDBlock * kQDim, ring + slot * kSlotRings<kForm>, tab->ctl + b, part + b * kBlockPart<kForm>,
+                       blockIdx.x, blockIdx.y);
 }
 // grid (32 heads, rows), a thread per dim
-__global__ void __launch_bounds__(kHeadDim) many_attend_merge_kernel(const float* __restrict__ part, const ManyTab* __restrict__ tab,
-                                                                     uint16_t* __restrict__ out) {
+template <Form kForm>
+__global__ void __launch_bounds__(kHeadDim) many_attend_merge_kernel(const float* __restrict__ part, const float* __restrict__ sink,
+                                                                     const ManyTab* __restrict__ tab, uint16_t* __restrict__ out) {
     const int b = blockIdx.y >> 3;
     if (tab->slot[b] < 0) return;
-    merge_body(part + b * kBlockPart, tab->ctl + b, out + static_cast<size_t>(b) * kDBlock * kQDim, blockIdx.x, blockIdx.y & 7);
+    merge_body<kForm>(part + b * kBlockPart<kForm>, sink, tab->ctl + b, out + static_cast<size_t>(b) * kDBlock * kQDim, blockIdx.x, blockIdx.y & 7);
 }
+template <Form kForm>
 __global__ void __launch_bounds__(128) many_walk_kernel(const float* __restrict__ val, const int* __restrict__ id, const float* __restrict__ g,
                                                         const uint16_t* __restrict__ A, const uint16_t* __restrict__ B,
                                                         const ManyIn* __restrict__ in, Out* __restrict__ out) {
     const int b = blockIdx.x, row = 8 * b + 1;
     if (in->seq[b].slot < 0) return;
-    walk_body(val + row * kDTop, id + row * kDTop, g + row * kDRank, A, B, [&] { return in->seq[b].token; }, out + b);
+    walk_body<kForm>(val + row * kDTop, id + row * kDTop, g + row * kSizes<kForm>.rank, A, B, [&] { return in->seq[b].token; }, out + b);
 }
 
 }  // namespace
@@ -259,12 +260,12 @@ void many_prod_taps(const Prod& a, const uint16_t* cells, const ManyTab* tab, in
     p.x = cells, p.ldx = kDTaps * kHidden, p.tab = tab;
     launch<To::f32>(p, dim3(p.na, kDTaps), blocks, s);
 }
-void many_prod_gate(const Prod& a, int k, const uint16_t* x, int ldx, uint16_t* x2, int ldy, int blocks, cudaStream_t s) {
+void many_prod_gate(const Prod& a, float up_scale, int k, const uint16_t* x, int ldx, uint16_t* x2, int ldy, int blocks, cudaStream_t s) {
     M8 p;
     p.a = a;
     p.a.ldy = ldy;
     p.na = blocks8(a);
-    p.k = k, p.x = x, p.ldx = ldx, p.x2 = x2;
+    p.k = k, p.x = x, p.ldx = ldx, p.x2 = x2, p.up = up_scale;
     launch<To::gate>(p, dim3(p.na), blocks, s);
 }
 void many_conv_in(const uint16_t* x, const float* dyn, const float* base, uint16_t* y, int blocks, cudaStream_t s) {
@@ -280,15 +281,20 @@ void many_heads_block(const Heads& h, const ManyTab* tab, int blocks, cudaStream
 void many_heads_context(const Heads& h, const ManyTab* tab, int blocks, cudaStream_t s) {
     many_heads_context_kernel<<<dim3(8 * blocks, h.layers * kKVHeads), 32, 0, s>>>(h, tab);
 }
-void many_attend(const uint16_t* q, const uint16_t* ring, const ManyTab* tab, float* part, int blocks, cudaStream_t s) {
-    many_attend_kernel<<<dim3(kDSplits, kKVHeads, blocks), kDBlock * 32, 0, s>>>(q, ring, tab, part);
+void many_attend(Form f, const uint16_t* q, const uint16_t* ring, const ManyTab* tab, float* part, int blocks, cudaStream_t s) {
+    const dim3 grid(sizes_of(f).splits(), kKVHeads, blocks);
+    if (f == Form::dflash2) many_attend_kernel<Form::dflash2><<<grid, kDBlock * 32, 0, s>>>(q, ring, tab, part);
+    else many_attend_kernel<Form::dspark><<<grid, kDBlock * 32, 0, s>>>(q, ring, tab, part);
 }
-void many_attend_merge(const float* part, const ManyTab* tab, uint16_t* out, int blocks, cudaStream_t s) {
-    many_attend_merge_kernel<<<dim3(kQHeads, 8 * blocks), kHeadDim, 0, s>>>(part, tab, out);
+void many_attend_merge(Form f, const float* part, const float* sink, const ManyTab* tab, uint16_t* out, int blocks, cudaStream_t s) {
+    const dim3 grid(kQHeads, 8 * blocks);
+    if (f == Form::dflash2) many_attend_merge_kernel<Form::dflash2><<<grid, kHeadDim, 0, s>>>(part, sink, tab, out);
+    else many_attend_merge_kernel<Form::dspark><<<grid, kHeadDim, 0, s>>>(part, sink, tab, out);
 }
-void many_walk(const float* val, const int* id, const float* g, const uint16_t* A, const uint16_t* B, const ManyIn* in,
+void many_walk(Form f, const float* val, const int* id, const float* g, const uint16_t* A, const uint16_t* B, const ManyIn* in,
                Out* out, int blocks, cudaStream_t s) {
-    many_walk_kernel<<<blocks, 128, 0, s>>>(val, id, g, A, B, in, out);
+    if (f == Form::dflash2) many_walk_kernel<Form::dflash2><<<blocks, 128, 0, s>>>(val, id, g, A, B, in, out);
+    else many_walk_kernel<Form::dspark><<<blocks, 128, 0, s>>>(val, id, g, A, B, in, out);
 }
 
 }  // namespace fp4::nh::df

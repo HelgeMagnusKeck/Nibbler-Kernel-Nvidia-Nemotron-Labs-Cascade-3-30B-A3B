@@ -1,6 +1,7 @@
-// dflash_k.h - the sizes and the CUDA kernels of the DFlash 2 drafter (dflash.h): a block of 8 rows through 5 layers,
-// the target's hidden states ("taps") into its K/V rings, the candidates and the walk that picks the drafts. FP16
-// between the steps, FP32 sums, weights in the target's R8 form. Launchers only: none allocates or synchronises.
+// dflash_k.h - the sizes and the CUDA kernels of the two drafters (dflash.h), DFlash 2 and DSpark: a block of 8 rows
+// through 5 or 6 layers, the target's hidden states ("taps") into their K/V rings, the candidates and the walk that picks
+// the drafts. FP16 between the steps, FP32 sums, weights in the target's R8 form. Launchers only: none allocates or
+// synchronises.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -13,22 +14,22 @@
 
 namespace fp4::nh::df {
 
-inline constexpr int kDLayers = 5, kDBlock = 8, kDDrafts = kDBlock - 1, kDInter = 4096, kDMask = 990;
+// What both have: the block, the mask token, the taps, the heads.
+inline constexpr int kDBlock = 8, kDDrafts = kDBlock - 1, kDMask = 990;
 inline constexpr float kDEps = 1e-6f;
 inline constexpr int kDTaps = 6, kDTapLayer[kDTaps] = {1, 5, 19, 29, 41, 51};   // the residual after these layers
 inline constexpr int kDGroups = kHidden / 16, kDDyn = 4 * kDGroups;              // a row's conv kernels: [side][tap][168]
 inline constexpr int kDKv = 2 * kKVDim;                                          // 512: k | v
-inline constexpr int kDWindow = 4096;    // context positions a block sees (the last layer was trained without a limit)
 inline constexpr int kDRing = 8192;      // K/V cells per layer: the window, and room to go back after a long reply
 // Tap rows kept until they are committed, a power of two: after a step at most half of them wait (DFlash::keep_up), and the
 // next step adds its own, up to kVerifyRows.
 inline constexpr int kDTapCells = 2 * std::max(64, kVerifyRows);
 inline constexpr uint64_t kDTapHalves = static_cast<uint64_t>(kDTapCells) * kDTaps * kHidden;
 inline constexpr int kDCommit = 8;       // rows a draft pass commits first
-inline constexpr int kDRank = 256, kDTop = 16;
-// The drafts come from the whole head: its first 65,536 rows alone (99 MB less to read, ~0.37 ms of a ~15 ms round) kept
-// 1.55 / 2.15 instead of 1.73 / 2.44 of 7 drafts (new code / Python, tests/reference/dflash2_eval.py --vocab), 3-4 % fewer
-// tokens a round.
+inline constexpr int kDTop = 16;         // candidates of a draft
+// The drafts come from the whole head, on the N1X without reading all of it (screen_k.h). Its first 65,536 rows alone (99 MB
+// less to read, ~0.37 ms of a ~15 ms round) kept 1.55 / 2.15 instead of 1.73 / 2.44 of 7 drafts (new code / Python,
+// tests/reference/dflash2_eval.py --vocab), 3-4 % fewer tokens a round.
 inline constexpr int kDHead = kVocab;
 inline constexpr int kDChunk = 4096, kDChunks = kDHead / kDChunk;
 // Keys and values that one block of the attention reads. Each leaves 130 floats a head and row, with 64 keys twice what
@@ -39,8 +40,24 @@ inline constexpr int kDSplit = 256;
 #else
 inline constexpr int kDSplit = 64;
 #endif
-inline constexpr int kDSplits = kDWindow / kDSplit + 2;
 inline constexpr int kDPart = 16 * 130;  // floats of one (range, KV head, row) partial of the attention
+
+// What differs. DFlash 2's rows see all of their block and pass a convolution before and after each part of a layer; its
+// walk scales the pair table by the row's hidden state. DSpark's rows see those before them only, each head has a weight
+// that goes nowhere (its "sink"), and the walk adds a plain pair table of rank 512.
+enum class Form { dflash2, dspark };
+struct Sizes {
+    int layers, inter;
+    int window;       // context positions a row sees (DFlash 2's last layer was trained without a limit)
+    int split;        // keys and values that one block of the attention reads
+    int rank;         // of the pair table
+    double theta;     // of the rotation
+    constexpr int splits() const { return window / split + 2; }
+};
+template <Form f>
+inline constexpr Sizes kSizes = f == Form::dflash2 ? Sizes{5, 4096, 4096, kDSplit, 256, 1e7} : Sizes{6, 6144, 1024, kDSplit, 512, 1e4};
+constexpr Sizes sizes_of(Form f) { return f == Form::dflash2 ? kSizes<Form::dflash2> : kSizes<Form::dspark>; }
+inline constexpr int kDLayersMost = 6;
 
 constexpr int tap_index(int layer) {
     for (int k = 0; k < kDTaps; ++k)
@@ -92,7 +109,8 @@ void prod8(const Prod& a, const Prod* b, int k, const uint16_t* x, int ldx, int 
 // commit; y [kDTaps][kDCommit][kHidden], one part a tap.
 void prod8_taps(const Prod& a, const uint16_t* cells, const Ctl* ctl, cudaStream_t s);
 // Gate and up in one matrix, groups of 8 rows in turn (gate, up, gate, ...): x2 = fp16(silu(gate) * up) [rows][n / 2].
-void prod8_gate(const Prod& a, int k, const uint16_t* x, int ldx, uint16_t* x2, int ldy, cudaStream_t s);
+// up_scale: the up part's own matrix scale.
+void prod8_gate(const Prod& a, float up_scale, int k, const uint16_t* x, int ldx, uint16_t* x2, int ldy, cudaStream_t s);
 
 // out = fp16(norm(x) * w), rows of kHidden; x the sum of `splits` arrays of `rows` rows.
 void norm_rows(const float* x, const float* w, int rows, uint16_t* out, cudaStream_t s, int splits = 1);
@@ -101,6 +119,8 @@ void conv_in(const uint16_t* x, const float* dyn, const float* base, uint16_t* y
 // resid += the same convolution (side 1) of o; x = fp16(norm(resid) * w).
 void conv_out(const float* o, const float* dyn, const float* base, const float* w, float* resid, uint16_t* x,
               cudaStream_t s);
+// Without a convolution: resid += o [kDSplitsOut][rows][kHidden], x = fp16(norm(resid) * w).
+void add_out(const float* o, const float* w, float* resid, uint16_t* x, int rows, cudaStream_t s);
 
 // q (null: context rows) and k normed per head and rotated, k and v into the layer's ring at the rows' positions.
 struct Heads {
@@ -113,20 +133,22 @@ struct Heads {
     const Ctl* ctl = nullptr;
     const double* freq = nullptr;              // [64] theta^(-2 i / 128)
     int base = -1;                             // >= 0: row 0's position (a prompt's rows); else ctl's
+    uint64_t slot_rings = 0;                   // many_k.h: from one slot's rings to the next one's
 };
 inline constexpr uint64_t kDRingHalves = static_cast<uint64_t>(kDRing) * kKVDim * 2;   // of one layer
 void heads_block(const Heads& h, cudaStream_t s);
 void heads_context(const Heads& h, int rows, cudaStream_t s);
 
-// The block's rows over the ring's window and each other (no mask inside the block). part: [kDSplits][2][8][kDPart].
-void attend(const uint16_t* q, const uint16_t* ring, const Ctl* ctl, float* part, cudaStream_t s);
-void attend_merge(const float* part, const Ctl* ctl, uint16_t* out, cudaStream_t s);
+// The block's rows over the ring's window and each other. part: [splits()][2][8][kDPart]. sink (DSpark): [32], the
+// logarithm of the weight that goes nowhere, by head.
+void attend(Form f, const uint16_t* q, const uint16_t* ring, const Ctl* ctl, float* part, cudaStream_t s);
+void attend_merge(Form f, const float* part, const float* sink, const Ctl* ctl, uint16_t* out, cudaStream_t s);
 
 // The 16 best of each row's kDHead logits: first per chunk, then merged and walked: draft j is the candidate c with
-// the largest logit + sum_r A[previous][r] g[j][r] B[c][r].
-void top_chunks(const float* logits, float* cv, int* ci, cudaStream_t s, int rows = kDDrafts);
-void top_merge(const float* cv, const int* ci, float* val, int* id, cudaStream_t s, int rows = kDDrafts);
-void walk(const float* val, const int* id, const float* g, const uint16_t* A, const uint16_t* B, const int* ids,
+// the largest logit + sum_r A[previous][r] g[j][r] B[c][r] (DSpark: no g).
+void top_chunks(const float* logits, float* cv, int* ci, cudaStream_t s);
+void top_merge(const float* cv, const int* ci, float* val, int* id, cudaStream_t s);
+void walk(Form f, const float* val, const int* id, const float* g, const uint16_t* A, const uint16_t* B, const int* ids,
           const int* pos, Out* out, cudaStream_t s);
 
 // *at = the GPU's nanosecond clock once everything before it on the stream is done (events do not time the inside of a

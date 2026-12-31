@@ -119,6 +119,45 @@ const char* kCalls = R"({"messages":[{"role":"user","content":"Read README.md an
                      R"("reasoning_effort":"off","tools":[{"type":"function","function":{"name":"read_file","parameters":)"
                      R"({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]})";
 
+// Two questions about one long text: the second reads only its end again, and writes what it writes where it reads all.
+// On x64 two whole reads can differ already: the cores take a share of the experts, another one each time, and round
+// differently. So there the second answer has to be right, for an item that the model finds after a whole read too.
+void long_text(Engine& e, const CascadeFront& f) {
+    std::string text;
+    for (int i = 0; i < 5400; ++i) text += std::format("item {}: price {} euros\\n", i, 10 + (i * 7919) % 89);
+    const auto question = [&](int item) {
+        return f.chat(R"({"messages":[{"role":"user","content":")" + text + std::format("What is the price of item {}? Answer with the number only.", item) +
+                      R"("}],"reasoning_effort":"off"})", {});
+    };
+#ifdef CASCADE3_N1X
+    const int item = 3210;
+#else
+    const int item = 2900;
+#endif
+    const auto a = question(1234), b = question(item);
+    if (!check(a && b, "the long prompts")) return;
+    Request r = ask(**a, 8);
+#ifdef CASCADE3_N1X
+    r.top_logprobs = 5;
+#endif
+    const Got first = run(e, r);
+    r.prompt = &**b;
+    const Got second = run(e, r);
+    const int read = second.fin.prompt_tokens - second.fin.cached_tokens;
+    check(first.fin.cached_tokens < 1024 && first.fin.prompt_tokens >= 65536 && read > 0 && read <= 1024 + 64 + 16,
+          std::format("a second question about a text of {} tokens reads {} again", first.fin.prompt_tokens, read));
+#ifdef CASCADE3_N1X
+    r.cache_salt = "another client";
+    const Got whole = run(e, r);
+    check(whole.fin.cached_tokens == 0 && second == whole, "and writes the same as where all of it is read");
+#else
+    std::string answer;
+    f.tokenizer().decode(second.ids, answer);
+    const int price = 10 + (item * 7919) % 89;
+    check(answer.starts_with(std::to_string(price)), std::format("and finds the price: {} for {}", answer, price));
+#endif
+}
+
 void requests(Engine& e, const CascadeFront& f) {
     const auto chat = f.chat(kChat, {}), json = f.chat(kJson, {}), calls = f.chat(kCalls, {});
     if (!check(chat && json && calls, "the prompts")) return;
@@ -228,7 +267,7 @@ int main() {
     const auto set = [&](std::string_view name, std::string_view value) {
         if (const auto r = options.set(name, value); !r) check(false, r.error().message);
     };
-    set("context", "16384");
+    set("context", "81920");
     set("warm-hold", "20");
 #ifdef CASCADE3_N1X
     set("slots", "2");
@@ -273,7 +312,7 @@ int main() {
             if (load == 2) check(got == want, "and the same probabilities, bit for bit");
 #endif
         }
-        if (load == 1) requests(**e, **front);
+        if (load == 1) requests(**e, **front), long_text(**e, **front);
         // The last request was a moment ago: the engine still holds the GPU's clocks.
         const auto t1 = std::chrono::steady_clock::now();
         e->reset();

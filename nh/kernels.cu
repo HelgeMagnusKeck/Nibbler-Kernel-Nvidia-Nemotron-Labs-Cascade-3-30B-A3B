@@ -948,6 +948,7 @@ void gemv_r8(const R8& w, const float* x, int ldx, float* y, int ldy, int rows, 
     case 7: gemv_r8_kernel<7><<<grid, 256, 0, s>>>(w.nib, w.scl, w.gscale, w.n, w.k, x, ldx, y, ldy, epi); break;
     default: gemv_r8_kernel<8><<<grid, 256, 0, s>>>(w.nib, w.scl, w.gscale, w.n, w.k, x, ldx, y, ldy, epi); break;
     }
+    if (w.rest) gemv_r8(r8_rest(w), x, ldx, y, ldy, rows, Epi::add, s);
 }
 
 void gemv_r8_list(const R8Dev* table, const int* list, const int* count, int n, int k, const float* x, int xs, float* y,

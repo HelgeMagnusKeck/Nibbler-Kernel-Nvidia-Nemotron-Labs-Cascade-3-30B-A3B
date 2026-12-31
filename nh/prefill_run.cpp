@@ -113,9 +113,40 @@ struct XForm : AttnForm {
     // The experts' outputs on their way to combine: out_row() and out_scales() bytes a row, in the N4 form too
     static constexpr uint64_t out_row() { return kHidden; }
     static constexpr uint64_t out_scales() { return static_cast<uint64_t>(n4_scales(kHidden)); }
-    void x_grouped_out(const GemmGroup* g, int n, int k, const int* tiles, int nt, const uint8_t* q, const uint8_t* sx, uint8_t* y,
-                       uint8_t* ys, cudaStream_t s, int terms) {
-        gemm_r8_grouped_n4_out(g, n, k, tiles, nt, q, sx, nullptr, y, ys, s, terms);
+    void x_grouped_out(const GemmGroup* g, int n, int k, const int* tiles, int nt, const uint8_t* q, const uint8_t* sx, int rows,
+                       uint8_t* y, uint8_t* ys, cudaStream_t s, int terms) {
+        gemm_r8_grouped_n4_out(g, n, k, tiles, nt, q, sx, rows, y, ys, s, terms);
+    }
+    void x_order(std::vector<int>& tiles) { n4_order_tiles(tiles); }
+    // The experts' N4Maps in a table on the GPU, [MoE layer * 128 + expert][up's, down's]: an expert's are made when its
+    // weights are seen at a new place, and go up with the next batch.
+    N4Maps* maps = nullptr;
+    std::vector<N4Maps> maps_h;
+    std::vector<const uint8_t*> maps_of;   // the place each pair was made for
+    int maps_lo = 0, maps_hi = 0;          // the experts whose maps wait for their copy
+    static constexpr uint64_t kMapsBytes = 2ull * kMoeLayers * kExperts * sizeof(N4Maps);
+    static constexpr uint64_t kTopDown = sizeof(N4Maps);   // GemmGroup::top: from an expert's up product to its down
+    const uint8_t* x_top(int li, const R8Dev& up, const R8Dev& down) {
+        if (maps_h.empty()) maps_h.resize(kMapsBytes / sizeof(N4Maps)), maps_of.resize(kMoeLayers * kExperts);
+        if (maps_of[li] != up.nib) {   // an expert's matrices move together
+            maps_of[li] = up.nib;
+            n4_maps(up.nib, up.scl, kInter, kHidden, &maps_h[2 * li]);
+            n4_maps(down.nib, down.scl, kHidden, kInter, &maps_h[2 * li + 1]);
+            if (maps_lo == maps_hi) maps_lo = li, maps_hi = li + 1;
+            else maps_lo = std::min(maps_lo, li), maps_hi = std::max(maps_hi, li + 1);
+        }
+        return reinterpret_cast<const uint8_t*>(maps + 2 * li);
+    }
+    struct MapCopy {
+        const void* from;
+        void* to;
+        size_t bytes;
+    };
+    void x_maps_at(uint8_t* gpu) { maps = reinterpret_cast<N4Maps*>(gpu); }
+    MapCopy x_maps_copy() {
+        const MapCopy m{maps_h.data() + 2 * maps_lo, maps + 2 * maps_lo, 2 * sizeof(N4Maps) * (maps_hi - maps_lo)};
+        maps_lo = maps_hi = 0;
+        return m;
     }
     void x_combine(float* x, const int* inv, const float* wts, int m, const uint8_t* out, const uint8_t* outs, int c0, int c1, cudaStream_t s) {
         combine_rows_n4(x, inv, wts, m, out, outs, c0, c1, s);
@@ -190,8 +221,8 @@ struct XForm : AttnForm {
     // Outputs on their way to combine: fp16, or whole numbers of 8 bits with an fp16 step per 16 (Sizes::i8)
     uint64_t out_row() const { return i8 ? kHidden : kHidden * 2; }
     uint64_t out_scales() const { return i8 ? kHidden / 16 * 2 : 0; }
-    void x_grouped_out(const GemmGroup* g, int n, int k, const int* tiles, int nt, const uint8_t* q, const uint8_t* sx, uint8_t* y,
-                       uint8_t* ys, cudaStream_t s, int) const {
+    void x_grouped_out(const GemmGroup* g, int n, int k, const int* tiles, int nt, const uint8_t* q, const uint8_t* sx, int,
+                       uint8_t* y, uint8_t* ys, cudaStream_t s, int) const {
         if (i8) gemm_r8_grouped_i8_out(g, n, k, tiles, nt, rows(q, sx, true), reinterpret_cast<int8_t*>(y), reinterpret_cast<__half*>(ys), s);
         else gemm_r8_grouped_f8(g, n, k, tiles, nt, q, fl(sx), nullptr, y, n, GemmEpi::store_f16, s);
     }
@@ -207,6 +238,17 @@ struct XForm : AttnForm {
         if (i8) gemm_r8_grouped_i8_q(g, n, k, tiles, nt, rows(q, sx), gather, r, rows(q_out, sx_out, true), s);
         else gemm_r8_grouped_f8_q(g, n, k, tiles, nt, q, fl(sx), gather, q_out, fl(sx_out), s);
     }
+    // the N1X's tensor maps (N4Maps): none here
+    void x_order(std::vector<int>&) {}
+    void x_maps_at(uint8_t*) {}
+    static constexpr uint64_t kMapsBytes = 0, kTopDown = kInter;
+    static const uint8_t* x_top(int, const R8Dev&, const R8Dev&) { return nullptr; }
+    struct MapCopy {
+        const void* from;
+        void* to;
+        size_t bytes;
+    };
+    static MapCopy x_maps_copy() { return {}; }
 };
 #endif
 
@@ -216,7 +258,7 @@ constexpr uint64_t kTopsDense = al(static_cast<uint64_t>(kLayers) * (kMInProj + 
 constexpr uint64_t kTopsExpert = kInter + kHidden, kTopsExperts = static_cast<uint64_t>(kMoeLayers) * kExperts * kTopsExpert;
 
 struct Layout {
-    uint64_t x, xh, logits, ids6, wts6, inv, gather, cmap, counts, offsets, groups, tiles, u, staging, scratch, zx_keep, total;
+    uint64_t x, xh, logits, ids6, wts6, inv, gather, cmap, counts, offsets, groups, tiles, u, staging, scratch, zx_keep, maps, total;
     uint64_t rinv;   // 1 / rms per row of the MoE norm (rmsnorm_rows_q8w -> router_rows_x)
     // the products' X (Sizes::f8): the MoE input of the whole chunk, a sub-chunk's dense input, a batch's down input
     uint64_t q8, sx8, q8s, sxs, q8r, sxr;
@@ -293,6 +335,7 @@ Layout layout(const PrefillRunner::Sizes& sz, int max_ctx) {
     l.staging = take(static_cast<uint64_t>(sz.slots) * kExpertBytes);
     l.scratch = take(attn_prefill_scratch(sz.sub_rows, max_ctx));
     l.zx_keep = take(static_cast<uint64_t>(kMambaLayers) * kMaxRows * kMInProj * 4);
+    l.maps = take(XForm::kMapsBytes);   // kept between chunks: outside idle_ranges()
     if (sz.f8) {
         constexpr int kWide = std::max({kMInner, kQDim, kSharedInter});
         l.q8 = take(m * kHidden);
@@ -411,9 +454,16 @@ struct PrefillRunner::Impl : XForm {
         if (f8on() && !dense_exact) {
             x_quant(in, ldx, r, w.k, q8s, sxs, s);
             x_product(w, q8s, sxs, r, y, ldy, epi, s);
+            if (w.rest) x_product(r8_rest(w), q8s, sxs, r, y, ldy, GemmEpi::add_f32, s);
         } else {
             gemm_r8(w, in, ldx, r, y, ldy, epi, s, sums());
         }
+    }
+    // to += w in for the sub-chunk's inputs in q8s: an output matrix, whose second nibbles (ModelOptions::out8) are a
+    // product of their own
+    void add_out(const R8& w, int r, float* to, cudaStream_t s) {
+        x_product(w, q8s, sxs, r, to, kHidden, GemmEpi::add_f32, s);
+        if (w.rest) x_product(r8_rest(w), q8s, sxs, r, to, kHidden, GemmEpi::add_f32, s);
     }
     bool small = false;          // this chunk is a verify step (cold experts on the cores)
 
@@ -896,9 +946,9 @@ struct PrefillRunner::Impl : XForm {
                         up = c.hot_up[c.slot[li]];
                         down = c.hot_down[c.slot[li]];
                     }
-                    const uint8_t* const top = top_exp ? top_exp + static_cast<size_t>(li) * kTopsExpert : nullptr;
+                    const uint8_t* const top = kN4 ? x_top(li, up, down) : top_exp ? top_exp + static_cast<size_t>(li) * kTopsExpert : nullptr;
                     gu[ng] = {up.nib, up.scl, up.gscale, rows, take, top};
-                    gd[ng] = {down.nib, down.scl, down.gscale, rows, take, top ? top + kInter : nullptr};
+                    gd[ng] = {down.nib, down.scl, down.gscale, rows, take, top ? top + kTopDown : nullptr};
                     ++ng;
                 }
                 rows += take;
@@ -913,6 +963,13 @@ struct PrefillRunner::Impl : XForm {
             if (ng > 0) {
                 const int nt = gemm_grouped_tiles(gu, ng, tiles_host, ex8 ? kGemmTileRowsF8 : kGemmTileRows);
                 if (static_cast<int>(tiles_host.size()) > kMaxTileInts) return fail("prefill: tile list too long");
+                if (ex8) x_order(tiles_host);
+                if (const auto mc = x_maps_copy(); mc.bytes) {
+                    uint8_t* const mp = pin<uint8_t>(mc.bytes);
+                    if (!mp) return fail("prefill: pinned arena full");
+                    std::memcpy(mp, mc.from, mc.bytes);
+                    CK(cudaMemcpyAsync(mc.to, mp, mc.bytes, cudaMemcpyHostToDevice, s));
+                }
                 int* tp = pin<int>(tiles_host.size());
                 if (!tp) return fail("prefill: pinned arena full");
                 std::memcpy(tp, tiles_host.data(), tiles_host.size() * 4);
@@ -927,7 +984,7 @@ struct PrefillRunner::Impl : XForm {
                     x_grouped_q(groups, kInter, kHidden, tiles, nt, q8, sx8, gather + c0, c1 - c0, q8r, sxr, s, moe_terms());
                     mark(ph_up);
                     const size_t at = static_cast<size_t>(c0 - pend0);
-                    x_grouped_out(groups + kExperts, kHidden, kInter, tiles, nt, q8r, sxr, outq + at * out_row(),
+                    x_grouped_out(groups + kExperts, kHidden, kInter, tiles, nt, q8r, sxr, c1 - c0, outq + at * out_row(),
                                   outs + at * out_scales(), s, moe_terms());
                     mark(ph_down);
                     pend = c1 - pend0;
@@ -1075,7 +1132,7 @@ struct PrefillRunner::Impl : XForm {
                             }
                             x_gated(L.mw, zh, xh16, r, q8s, sxs, s);
                             mark(ph_gn);
-                            x_product(L.out_proj, q8s, sxs, r, xr, kHidden, GemmEpi::add_f32, s);
+                            add_out(L.out_proj, r, xr, s);
                             mark(ph_out);
                             continue;
                         }
@@ -1086,7 +1143,7 @@ struct PrefillRunner::Impl : XForm {
                         mark(ph_scan);
                         x_gated(L.mw, zh, xbc, r, q8s, sxs, s);
                         mark(ph_gn);
-                        x_product(L.out_proj, q8s, sxs, r, xr, kHidden, GemmEpi::add_f32, s);
+                        add_out(L.out_proj, r, xr, s);
                         mark(ph_out);
                         continue;
                     }
@@ -1108,7 +1165,7 @@ struct PrefillRunner::Impl : XForm {
                         gated_norm_rows(L.mw, z, xbc, r, y16, s);
                     mark(ph_gn);
                     if (nq)
-                        x_product(L.out_proj, q8s, sxs, r, xr, kHidden, GemmEpi::add_f32, s);
+                        add_out(L.out_proj, r, xr, s);
                     else
                         dense(L.out_proj, y16, kMInner, r, xr, kHidden, GemmEpi::add_f32, s);
                     mark(ph_out);
@@ -1240,6 +1297,7 @@ Result<std::unique_ptr<PrefillRunner>> PrefillRunner::create(const PrefillCtx& c
     m.counts = reinterpret_cast<int*>(gpu + l.counts);
     m.offsets = reinterpret_cast<int*>(gpu + l.offsets);
     m.groups = reinterpret_cast<GemmGroup*>(gpu + l.groups);
+    m.x_maps_at(gpu + l.maps);
     m.tiles = reinterpret_cast<int*>(gpu + l.tiles);
     m.staging = gpu + l.staging;
     m.scratch = gpu + l.scratch;

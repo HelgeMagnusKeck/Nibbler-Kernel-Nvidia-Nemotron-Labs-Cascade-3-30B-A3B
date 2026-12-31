@@ -3,7 +3,8 @@
 // 4 * 128 * 32 per row and key it sees); kv_append_rows; and for scale the GPU's FP16 mma.sync peak with FP32 sums and
 // with FP16 sums at the start and the end (the laptop's clock moves by 10-20 % between runs). `fattn_bench k8`:
 // attn_prefill_pv16 against attn_prefill_k8 (K as kv8 codes, Q K in int32) instead. A second and a third argument:
-// only that n and that p0. (On the N1X attn_prefill is a kernel of its own, fattn.cu.)
+// only that n and that p0 (0 and -1: all); a fourth: the longest context, 131072 without it. (On the N1X attn_prefill
+// is a kernel of its own, fattn.cu.)
 #include "nh/fattn/fattn.h"
 
 #include <cuda_fp16.h>
@@ -28,7 +29,8 @@
 namespace {
 
 constexpr int kLdq = 4608, kLdo = 4096, kKV = 256;
-constexpr int kMaxCtx = 131072, kMaxN = 8192;
+constexpr int kMaxN = 8192;
+int kMaxCtx = 131072;   // the fourth argument
 
 // kv8 codes 1..255 (c = -127..127) and scales 2^-6 for the k8 form
 __global__ void fill8_kernel(uint8_t* p, size_t n, uint16_t* sc, size_t ns) {
@@ -118,6 +120,7 @@ int main(int argc, char** argv) {
     const bool e4 = drift || (argc > 1 && std::string_view(argv[1]) == "e4");   // the 8-bit form against pv16
     const bool k8 = e4 || (argc > 1 && std::string_view(argv[1]) == "k8");
     const int only_n = argc > 2 ? std::atoi(argv[2]) : 0, only_p0 = argc > 3 ? std::atoi(argv[3]) : -1;
+    if (argc > 4) kMaxCtx = std::atoi(argv[4]);
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
     std::printf("fattn_bench: %s, %d SMs\n", prop.name, prop.multiProcessorCount);
