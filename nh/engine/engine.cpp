@@ -50,12 +50,18 @@ static_assert(kMaxSlots == nh::kMaxSlots);
 constexpr int32_t kEosA = 2, kEosB = 11;   // </s>, <|im_end|> (generation_config.json)
 // A resume point or a copy to system RAM that saves fewer tokens than this from being read again is not made.
 constexpr size_t kWorth = 1024;
+// A prompt with so many tokens to read gets a resume point shortly before its end too: the next question about the same
+// long text differs only in its last lines, and this one's end is of no use to it. A part more to read and the copy
+// take 90 ms on the N1X: 4 % of a read of 36,000 tokens, 1 % of one of 114,000.
+constexpr size_t kLongRead = 65536;
 // While others write, a prompt is read in parts of this many tokens (about 0.22 s each, what a writer waits), and the
 // writers get this much time of a part's before the next one.
 constexpr size_t kPartRows = 1536;
 constexpr double kWriteShare = 0.25;
 // Of several prompts the one with the least left is read first; one that stood still for so long goes before it.
 constexpr double kReadWaitMs = 2000.0;
+// Memory on demand: a prompt starts when there is some for this much of a reply too.
+constexpr int kReplyRoom = 2048;
 
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -83,7 +89,8 @@ public:
         e->status_.total_slots = s.model.slots;
         e->snaps_.resize(static_cast<size_t>(s.snapshots));
         const nh::MemoryUse& mem = e->model_->memory();
-        gpu::note_held(static_cast<int64_t>(mem.device), static_cast<int64_t>(mem.pinned));
+        // K and V on demand are noted as they come and go (sdk/nvidia/vmm.h).
+        gpu::note_held(static_cast<int64_t>(mem.device - (s.model.kv_on_demand ? mem.kv : 0)), static_cast<int64_t>(mem.pinned));
         if (const int blocks = nh::host_blocks(s, mem.kv_position); blocks > 0) {
             e->host_block_ = static_cast<size_t>(nh::HostTier::kBlock) * static_cast<size_t>(mem.kv_position);
             const size_t bytes = e->host_block_ * static_cast<size_t>(blocks);
@@ -266,6 +273,11 @@ private:
                     if (deferred_ < queue_.size()) r = queue_[deferred_];
                 }
                 if (!r) break;
+                if (waits_for_memory(*r)) {   // and those behind it with it, or a long prompt would never get its turn
+                    std::lock_guard lk(mu_);
+                    deferred_ = queue_.size();
+                    break;
+                }
                 if (waits_for_read(*r)) {
                     ++deferred_;
                     continue;
@@ -314,6 +326,33 @@ private:
         auto& l = best->leaves;
         if (const auto at = std::lower_bound(l.begin(), l.end(), most); at == l.end() || *at != most) l.insert(at, most);
         return true;
+    }
+
+    // Memory on demand: the running requests leave too little for this prompt and the start of a reply.
+    bool waits_for_memory(const Req& r) const {
+        if (!model_->kv_on_demand() || !busy() || r.cancel.load()) return false;
+        uint64_t held = 0;
+        for (const Slot& s : slots_)
+            if (s.r) held += model_->kv_held(s.i);
+        return held + model_->kv_bytes(static_cast<int>(r.ids.size()) + kReplyRoom) > model_->kv_limit();
+    }
+
+    // Memory for the slot's tokens below `upto`; idle conversations leave for it, the one used longest ago first, but not
+    // `spare`. False: the running ones have it all.
+    Result<bool> make_room(Slot& s, size_t upto, const Slot* spare = nullptr, nh::HostTier::Conv** back = nullptr) {
+        for (;;) {
+            auto ok = model_->grow(s.i, static_cast<int>(std::min(upto, static_cast<size_t>(max_ctx_))));
+            if (!ok || *ok) return ok;
+            Slot* old = nullptr;
+            for (Slot& o : slots_)
+                if (!o.r && &o != &s && &o != spare && model_->kv_held(o.i) > 0 && (!old || o.used < old->used)) old = &o;
+            if (!old) return false;
+            if (auto e = model_->use(old->i); !e) return std::unexpected(e.error());
+            if (auto e = park(*old, 0, back); !e) return std::unexpected(e.error());
+            old->kv_ids.clear();
+            if (auto e = model_->give_back(old->i); !e) return std::unexpected(e.error());
+            if (auto e = model_->use(s.i); !e) return std::unexpected(e.error());
+        }
     }
 
     // The prompt to read a part of now; null: none.
@@ -566,6 +605,16 @@ private:
         const auto move = [&]() -> Result<void> {
             if (auto e = model_->use(s.i); !e) return e;
             if (auto e = park(s, keep, &back); !e) return e;
+            if (model_->kv_on_demand()) {   // for the whole prompt now: two half read ones could each wait for the other's
+                auto ok = make_room(s, need + kReplyRoom, src, &back);
+                if (!ok) return std::unexpected(ok.error());
+                if (!*ok && src && src != &s && !src->r) from = 0, src = nullptr, snap = nullptr, ok = make_room(s, need + kReplyRoom, nullptr, &back);
+                if (!ok) return std::unexpected(ok.error());
+                if (!*ok)
+                    return fail("no memory for a conversation of {} tokens: it takes {:.1f} GiB, all conversations together have {:.1f}", need,
+                                static_cast<double>(model_->kv_bytes(static_cast<int>(need))) / (1u << 30), static_cast<double>(model_->kv_limit()) / (1u << 30));
+                if (auto e = model_->give_back(s.i, static_cast<int>(need) + kReplyRoom); !e) return e;   // of a longer one before
+            }
             if (back) {
                 if (auto e = bring_back(*back, keep, from); !e) return e;
             } else if (src && src != &s) {
@@ -676,6 +725,10 @@ private:
         s.fin.cached_tokens = s.row.reused = s.cached;
         s.leaves.clear();
         if (r.cache && known >= s.from + kWorth && known + kWorth / 4 <= total) s.leaves.push_back(known);
+        if (r.cache && !snaps_.empty() && total - s.from >= kLongRead) {
+            const size_t tail = (total - kWorth) / 64 * 64;
+            if (s.leaves.empty() || s.leaves.back() + kWorth < tail) s.leaves.push_back(tail);   // else there is one near it
+        }
         progress(s, static_cast<size_t>(s.cached));
         if (!whole) return;
         auto tok = model_->choose_again(*whole, s.sp);
@@ -686,7 +739,7 @@ private:
     // One chunk of a prompt. Alone the chunks are those the prompt path would make itself (prefill_run.cpp run), so a
     // long read can be cancelled and shows how far it is; while others write they are short. The read stops besides
     // where a resume point is worth having: where this prompt leaves everything known (conversations that share a long
-    // beginning), every snap_stride tokens. The one at its end is saved once the first token is out (50 MB to pinned
+    // beginning), shortly before the end of a long text (kLongRead), every snap_stride tokens. The one at its end is saved once the first token is out (50 MB to pinned
     // RAM, the first time also pinning it: 7 to 15 ms that the client need not wait for).
     void read_part(Slot& s, bool others_write) {
         const Req& r = *s.r;
@@ -782,6 +835,15 @@ private:
         w.clear();
         for (Slot& s : slots_)
             if (s.writing) w.push_back(&s);
+        if (model_->kv_on_demand())   // the newest first to end where there is no more
+            for (size_t i = w.size(); i-- > 0;) {
+                Slot& s = *w[i];
+                auto ok = make_room(s, static_cast<size_t>(model_->position(s.i)) + nh::kVerifyRows + 2);
+                if (ok && *ok) continue;
+                if (!ok) finish_error(s, ok.error());
+                else log_warning("no memory for more of a conversation: it ends at {} tokens", model_->position(s.i)), s.fin.reason = FinishReason::length, finish(s);
+                w.erase(w.begin() + static_cast<ptrdiff_t>(i));
+            }
         if (w.empty()) return;
         if (w.size() == 1) {
             if (auto e = step_alone(*w[0]); !e) return finish_error(*w[0], e.error());
@@ -890,7 +952,7 @@ private:
         // The draft model's tokens for 2 and 3 requests are written as fast in up to 8 rows as in more (code and
         // thinking), and there no reply depends on the others.
         const bool exact = narrow || (w.size() <= 3 && !copies);
-        nh::share_rows(std::span(offers, w.size()), exact ? nh::kMaxRows : all ? nh::kBatchRows : nh::kMixedRows);
+        nh::share_rows(std::span(offers, w.size()), exact ? nh::kMaxRows : all ? nh::kBatchRows : nh::mixed_rows(static_cast<int>(w.size())));
         for (size_t i = 0; i < w.size(); ++i)
             parts[i].slot = w[i]->i, parts[i].drafts = std::span<const int32_t>(w[i]->draft, static_cast<size_t>(offers[i].take));
         const double t = now_ms();
@@ -969,7 +1031,10 @@ private:
 
     // The slot is idle again.
     void leave(Slot& s, bool keep) {
-        if (!keep) s.kv_ids.clear();
+        if (!keep) {
+            s.kv_ids.clear();
+            if (auto e = model_->give_back(s.i); !e) log_warning("{}", e.error().message);
+        }
         const std::shared_ptr<Req> r = std::move(s.r);
         s.r = nullptr;
         s.writing = false;

@@ -6,7 +6,7 @@
 
 namespace cascade3 {
 
-inline constexpr int32_t kMaxContext = 262144;   // tokens the model was trained for
+inline constexpr int32_t kMaxContext = 1048576;  // tokens the model was trained for
 
 std::span<const nibbler::Option> options();
 

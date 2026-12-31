@@ -21,7 +21,7 @@ model's files and does not touch the GPU, and the kernel's part of its output li
 | embedding | 0.7 GB | pinned memory | pinned memory |
 | snapshots, 50 MB each | 0.3 GB for 6 | pinned memory | pinned memory |
 | conversations that lost their slot (`host-cache-gib`) | none | pinned memory | pinned memory |
-| drafter, if there is one | 0.3 GB, and 0.13 GB pinned | GPU | GPU |
+| drafter, if there is one | 0.34 GB, laptop 0.3, and 0.13 GB pinned; DSpark 0.39 and 0.97 GB | GPU | GPU |
 
 *Pinned memory* is memory of the computer that Windows or Linux must not move, so that the GPU can read it by itself. No
 weight is kept twice, with one exception: on the laptop copies of some experts lie in memory that is idle at the moment.
@@ -32,6 +32,17 @@ and the place is better used for experts or conversations.
 **Every slot has its memory for a full conversation** from the start, there is no common pool. One conversation of
 262,144 tokens needs 0.8 GB, which is little beside the model. So a running request never has to end because others
 took the memory.
+
+**With `kv-on-demand` (N1X) there is one,** for settings whose full memory no GPU has: 32 requests of 1,048,576 tokens
+would be 106 GB. Only the addresses are taken at the start. Memory comes in pieces of 2 MB as a conversation grows, 8,192
+tokens at a time, and goes with it. All together may have what the GPU's own memory leaves after the model, less
+850 MB. The start is refused only if not even one full conversation fits. When the memory is used up:
+
+1. Idle conversations leave, the one used longest ago first (to the host tier, if there is one).
+2. A prompt that would not fit beside the running requests waits until one of them ends.
+3. A reply that needs more than there is ends as if its context were full, the newest first.
+
+A conversation, however short, holds about 50 MB.
 
 **One allocation.** The kernel takes the GPU's memory in one block, and the drafter's in another, while it loads. Later
 it takes nothing but the pinned memory of a snapshot at its first use, and the plan has counted that.
@@ -58,11 +69,14 @@ What one option changes, against the standard:
 
 | Option | GPU | Pinned |
 | --- | --- | --- |
-| `context` | about 4 KB a token: 3.2 KB for each slot, the rest once | |
-| `slots` | 64 MB and a whole `context` for each: 0.9 GB with 262,144 tokens, 0.27 GB with 65,536 | 2 more snapshots each |
+| `context` | about 4 KB a token: 3.2 KB for each slot, the rest once. 1048576 instead of 262144 with one slot: +2.9 GB | |
+| `slots` | 64 MB and a whole `context` for each: 0.9 GB with 262,144 tokens, 0.27 GB with 65,536, 3.4 GB with 1,048,576 | 2 more snapshots each |
+| `kv-on-demand` (N1X) | the `context` of one slot instead of all; more while conversations need it | |
 | `--no-kv8` | keys and values take 6 KB a token instead of 3.2 | the host tier holds half as many tokens |
 | `prompt-chunk` 8192 | -0.13 GiB | |
-| `drafter` | 0.3 GB, and 58 MB for every further slot | 0.13 GB |
+| `--outputs-8bit` (N1X) | 160 MB | |
+| `drafter` | 0.34 GB, laptop 0.3, and 58 MB for every further slot | 0.13 GB |
+| `drafter`, DSpark | 0.39 GB, and 65 MB for every further slot | 0.97 GB: its own embedding and its pair table |
 | `snapshots` | | 50 MB each |
 | `host-cache-gib` | | what you set; 1 GiB holds 338,000 tokens |
 

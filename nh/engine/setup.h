@@ -14,7 +14,7 @@
 
 namespace fp4::nh {
 
-inline constexpr int kMaxContext = 262144;    // the model's trained length
+inline constexpr int kMaxContext = 1048576;   // the model's trained length
 // Resume points without snapshots: an agent's turns need about four, and each slot keeps two of its own.
 constexpr int snapshots_auto(int slots) { return 4 + 2 * slots; }
 inline constexpr int kSnapshotsMax = 256;

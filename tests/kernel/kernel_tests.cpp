@@ -104,6 +104,58 @@ void line_numbers(const CascadeFront& f) {
     check(none && static_cast<const CascadePrompt&>(**none).unnumbered.empty(), "a file without numbers is not kept twice");
 }
 
+// What a reply changes while it copies is learnt and carried along, and what was learnt wrongly goes again.
+void edits() {
+    using fp4::nh::Edits;
+    std::vector<int32_t> source;
+    for (int i = 0; i < 600; ++i) source.push_back(i % 30 == 20 ? 7 : i % 30 == 21 ? 8 : 100 + i);
+    const auto changed = [&](std::vector<int32_t> to, int every) {
+        std::vector<int32_t> out;
+        for (size_t i = 0, seen = 0; i < source.size(); ++i) {
+            if (source[i] == 7 && seen++ % every == 0) out.insert(out.end(), to.begin(), to.end()), i += 1;
+            else out.push_back(source[i]);
+        }
+        return out;
+    };
+    std::vector<int32_t> prompt = source;
+    prompt.insert(prompt.end(), {1, 2, 3});
+    const int plain = steps_to_copy(prompt, source, {});
+    // 7 8 becomes: a longer name, a shorter one, a word more, a word less, nothing
+    for (const auto& to : std::vector<std::vector<int32_t>>{{5, 6, 9}, {5}, {7, 9, 8}, {7}, {}}) {
+        const int steps = steps_to_copy(prompt, changed(to, 1), {});
+        std::printf("a change at 20 places, %zu tokens for 2: %d steps, %d without a change\n", to.size(), steps, plain);
+        check(steps < plain + 14, "a change is carried along after the first or second time");
+    }
+    // The steps follow the build's step costs: 42 and 32 on the N1X, 54 and 38 on the laptop. Without what edits.h learns
+    // they are 59 and 47, 74 and 55.
+    for (const auto& [every, most] : {std::pair{2, 58}, {3, 42}}) {
+        const int steps = steps_to_copy(prompt, changed({5, 6, 9}, every), {});
+        std::printf("a change at every %d. of 20 places: %d steps\n", every, steps);
+        check(steps < most, "a change at some places only does not stop the copies");
+    }
+
+    Edits e;
+    std::vector<int32_t> text = prompt;
+    const auto write = [&](std::vector<int32_t> more) { text.insert(text.end(), more.begin(), more.end()), e.follow(text, source); };
+    const auto part = [&](int from, int to) { return std::vector<int32_t>(source.begin() + from, source.begin() + to); };
+    e.place(0, 0, 2, static_cast<int>(text.size()));
+    write(part(0, 20)), write({5, 6, 9}), write(part(22, 24));
+    check(e.known() == 1 && e.replacement(0).nf == 2 && e.replacement(0).nt == 3 && e.replacement(0).carried(), "a name for another is learnt once the reply is back");
+    int32_t d[64];
+    int next[64];
+    float sure[64];
+    int n = e.drafts(text, source, 40, d, next, sure);
+    check(n == 40 && d[25] == source[49] && d[26] == 5 && d[28] == 9 && d[29] == source[52] && next[28] == 52 && sure[26] > 0 && sure[27] < 0 && sure[29] == 0,
+          "and is in the next drafts");
+    write(part(24, 50)), write({5});
+    n = e.drafts(text, source, 8, d, next, sure);
+    check(n == 8 && d[0] == 6 && d[1] == 9 && d[2] == source[52], "one that began is ended");
+    write(part(51, 60));
+    check(e.known() == 1 && e.replacement(0).nf == 1 && e.replacement(0).to[0] == 5, "one that did not come goes, and what came is learnt");
+    write({1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012});
+    check(e.run() == 0 && e.drafts(text, source, 8, d, next, sure) == 0, "a reply that goes its own way has no place");
+}
+
 void gpus() {
     const auto runs = [](int major, int minor, int sms, std::string& why) {
         const auto r = cascade3::runs_on({.arch = std::format("{}.{}", major, minor), .name = "the GPU", .units = sms});
@@ -131,7 +183,7 @@ void folders(const std::string& model) {
     };
     NibModel m;
     std::string why;
-    check(probe(model, m, why) && m.max_context == 262144, "knows its model: " + why);
+    check(probe(model, m, why) && m.max_context == 1048576, "knows its model: " + why);
     const auto folder = std::filesystem::temp_directory_path() / "cascade3-kernel-tests";
     std::filesystem::create_directories(folder);
     const auto other = [&](const char* config) {
@@ -161,7 +213,7 @@ void option_table(const std::string& model) {
     check(d.has_value(), "the defaults make a start");
     if (!d) return std::printf("%s\n", d.error().message.c_str()), void();
     check(d->model_dir == model && d->drafter_dir.empty() && d->kv8 == 1 && d->copy && d->prompt_chunk == 16384 &&
-              d->snap_stride == 0 && d->host_cache_gib == 0 && !d->prompt_4bit && d->slots == 1, "the defaults");
+              d->snap_stride == 0 && d->host_cache_gib == 0 && !d->prompt_4bit && !d->outputs_8bit && d->slots == 1, "the defaults");
     check(d->copy_wide == -1 && d->snapshots == -1, "what is not set is the engine's to choose");
     const auto e = make({{"copy-wide", "0"}, {"copy", "off"}, {"kv8", "off"}, {"snapshots", "0"}, {"snap-stride", "4096"},
                          {"host-cache-gib", "1.5"}, {"prompt-chunk", "8192"}, {"warm-hold", "2"}, {"context", "8192"},
@@ -179,15 +231,17 @@ void option_table(const std::string& model) {
     Options o(options());
 #ifdef CASCADE3_N1X
     check(d->max_context == 262144 && d->warm_hold_s == 0, "the N1X's context, and clocks that need no holding");
-    const auto n = make({{"slots", "4"}, {"prompt-4bit", "on"}});
-    check(n && n->slots == 4 && n->prompt_4bit, "several requests at once, prompts in 4 bits");
-    refused({{"slots", "9"}}, "slots is 9");
+    const auto n = make({{"slots", "4"}, {"prompt-4bit", "on"}, {"outputs-8bit", "on"}});
+    check(n && n->slots == 4 && n->prompt_4bit && n->outputs_8bit, "several requests at once, prompts in 4 bits, outputs in 8");
+    refused({{"slots", "33"}}, "slots is 33");
+    const auto w = make({{"context", "1048576"}, {"slots", "32"}, {"kv-on-demand", "on"}});
+    check(w && w->max_context == 1048576 && w->slots == 32 && w->kv_on_demand && !d->kv_on_demand, "the longest context for the most requests, memory on demand");
     check(!o.set("lend", "off") && !o.set("adapt-spares", "0"), "no options for experts outside the GPU");
 #else
     check(d->max_context == 65536 && d->warm_hold_s == 30 && d->adapt_spares == 4 && d->lend, "the laptop's defaults");
     const auto n = make({{"adapt-spares", "0"}, {"lend", "off"}});
     check(n && n->adapt_spares == 0 && !n->lend, "the experts stay where they are");
-    check(!o.set("slots", "2") && !o.set("prompt-4bit", "on"), "no options that act on the N1X only");
+    check(!o.set("slots", "2") && !o.set("prompt-4bit", "on") && !o.set("outputs-8bit", "on"), "no options that act on the N1X only");
 #endif
 }
 
@@ -395,6 +449,7 @@ void logging() {
 
 int main() {
     const std::string model = fp4::model::dev_model_dir();
+    edits();
     gpus();
     folders(model);
     option_table(model);

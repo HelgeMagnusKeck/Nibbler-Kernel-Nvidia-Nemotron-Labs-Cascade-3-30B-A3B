@@ -2,8 +2,12 @@
 // and the pass that finishes the scale records of a product written in the N4 form.
 #include "nh/gemm/gemm_n4.h"
 
+#include <cudaTypedefs.h>
+
 #include <algorithm>
-#include <type_traits>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 
 #include "nh/gemm/n4.cuh"
 #include "nh/machine.h"
@@ -11,14 +15,8 @@
 namespace fp4::nh {
 namespace {
 
-// 128 rows x 256 outputs, one CTA an SM: against 128 x 128 (two CTAs) and 256 x 128 it moves the fewest bytes from L2
-// (in_proj, 1024 rows: 262 MB against 394 and 332), and under a long load the chip's power sets its clock.
-using Tile128x256 = n4::Cfg<2, 4, 4, 1>;
-// Five stages fill the shared memory (8K code prompt, clocks against four): in_proj -4 %, out_proj -3 %, the experts'
-// first product with its own way to keep the stages apart -5 %, but the products that write N4 rows +3 to +8 %.
-template <GemmEpi E, bool kGrouped, bool kQ>
-using TileOf = std::conditional_t<!kQ || n4::kDrift<E, kGrouped>, n4::Cfg<2, 4, 5, 1>, Tile128x256>;
-constexpr int kRowBlock = 8;   // tiles along the rows that run together (n4::PN::rb): 48 CTAs share few weights and few rows
+using Tile = n4::Ring<2>;   // the size of a tile (n4.cuh)
+constexpr int kRowBlock = 8;   // tiles along the rows that run together (n4::PN::rb): 48 blocks share few weights and few rows
 
 // A warp a row, a lane a quarter of a block: rows of at most 32 * 4 * kBlocks inputs
 __global__ void __launch_bounds__(256) quant_rows_kernel(const __half* __restrict__ x, int ldx, int rows, int k,
@@ -86,25 +84,65 @@ __global__ void __launch_bounds__(256) fix_kernel(uint8_t* s, int rows, int k) {
     if (lane == 0) *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(sr) + n4_scales(k) - 4) = n4::row_factor(off);
 }
 
-template <GemmEpi E, bool kGrouped, bool kQ, int kTerms>
-void launch_terms(const n4::PN& p, cudaStream_t st) {
-    using C = TileOf<E, kGrouped, kQ>;
-    static const cudaError_t once = cudaFuncSetAttribute(n4::kernel<C, E, kGrouped, kQ, kTerms>,
-                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, C::kSmem);
-    (void)once;
-    n4::kernel<C, E, kGrouped, kQ, kTerms><<<std::min(p.gr * p.gn, kSMs), C::kThreads, C::kSmem, st>>>(p);
+// A tensor map is the driver's to write. A driver without that call cannot run the 4-bit tensor instruction either.
+PFN_cuTensorMapEncodeTiled_v12000 encoder() {
+    static const PFN_cuTensorMapEncodeTiled_v12000 f = [] {
+        void* p = nullptr;
+        cudaDriverEntryPointQueryResult r{};
+        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &p, 12000, cudaEnableDefault, &r) != cudaSuccess ||
+            r != cudaDriverEntryPointSuccess || !p) {
+            std::fprintf(stderr, "gemm_n4: the driver has no cuTensorMapEncodeTiled\n");
+            std::abort();
+        }
+        return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(p);
+    }();
+    return f;
 }
-template <GemmEpi E, bool kGrouped, bool kQ>
-void launch(n4::PN p, int gr, int terms, cudaStream_t st) {
-    p.gr = gr, p.gn = (p.n + Tile128x256::N - 1) / Tile128x256::N, p.rb = kRowBlock;
-    if (terms == 1) launch_terms<E, kGrouped, kQ, 1>(p, st);
-    else launch_terms<E, kGrouped, kQ, 2>(p, st);
+// Rows `stride` bytes apart, `width` words of 4 bytes in each; a box is box_w words of box_h rows. What a box holds
+// outside of them comes as zeros.
+void make_map(CUtensorMap* m, const void* p, int width, int rows, size_t stride, int box_w, int box_h, CUtensorMapSwizzle swizzle) {
+    const cuuint64_t dim[2] = {static_cast<cuuint64_t>(width), static_cast<cuuint64_t>(rows)}, strides[1] = {stride};
+    const cuuint32_t box[2] = {static_cast<cuuint32_t>(box_w), static_cast<cuuint32_t>(box_h)}, step[2] = {1, 1};
+    const CUresult r = encoder()(m, CU_TENSOR_MAP_DATA_TYPE_UINT32, 2, const_cast<void*>(p), dim, strides, box, step, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                 swizzle, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    if (r != CUDA_SUCCESS) {
+        std::fprintf(stderr, "gemm_n4: cuTensorMapEncodeTiled: %d (%d words, %d rows, %zu bytes apart)\n", static_cast<int>(r), width, rows, stride);
+        std::abort();
+    }
+}
+// a stage's weights: codes [group][64 inputs][4], in two halves; scales [group][32]
+void matrix_maps(CUtensorMap* codes, CUtensorMap* scales, const uint8_t* nib, const uint8_t* scl, int n, int k) {
+    make_map(codes, nib, k, n / 8, static_cast<size_t>(k) * 4, 32, Tile::GN, CU_TENSOR_MAP_SWIZZLE_NONE);
+    make_map(scales, scl, k / 8, n / 8, static_cast<size_t>(k) / 2, 8, Tile::GN, CU_TENSOR_MAP_SWIZZLE_NONE);
 }
 
-n4::PN dense(const R8& w, const uint8_t* q, const uint8_t* s, int rows, void* y, int ldy) {
+template <GemmEpi E, bool kGrouped, bool kQ, int kTerms, bool kGather>
+void launch_terms(const n4::PN& p, cudaStream_t st) {
+    using C = n4::Ring<kTerms>;
+    static const cudaError_t once = cudaFuncSetAttribute(n4::kernel<E, kGrouped, kQ, kTerms, kGather>,
+                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, C::kSmem);
+    (void)once;
+    n4::kernel<E, kGrouped, kQ, kTerms, kGather><<<std::min(p.gr * p.gn, kSMs), C::kThreads, C::kSmem, st>>>(p);
+}
+// rows: the rows of X that a tile's box may reach (kGather: unused)
+template <GemmEpi E, bool kGrouped, bool kQ, bool kGather = false>
+void launch(n4::PN& p, int gr, int rows, int terms, cudaStream_t st) {
+    p.gr = gr, p.gn = (p.n + Tile::N - 1) / Tile::N, p.rb = kRowBlock, p.rows = rows;
+    if (kGrouped) p.at = stream_number(st);
+    if (!kGather) {
+        for (int h = 0; h < 4; ++h)
+            make_map(&p.x[h], p.q, p.k / 4, rows, p.k, terms * 8, 32 * (h + 1), terms == 2 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
+        make_map(&p.xs, p.qs, n4_scales(p.k) / 4, rows, n4_scales(p.k), 8, Tile::R, CU_TENSOR_MAP_SWIZZLE_NONE);
+    }
+    if (terms == 1) launch_terms<E, kGrouped, kQ, 1, kGather>(p, st);
+    else launch_terms<E, kGrouped, kQ, 2, kGather>(p, st);
+}
+
+n4::PN dense(const R8& w, const uint8_t* q, const uint8_t* s, void* y, int ldy) {
     n4::PN p{};
-    p.nib = w.nib, p.scl = w.scl, p.gscale = w.gscale, p.q = q, p.qs = s, p.y = y, p.ldy = ldy;
-    p.n = w.n, p.k = w.k, p.rows = rows;
+    matrix_maps(&p.w, &p.ws, w.nib, w.scl, w.n, w.k);
+    p.gscale = w.gscale, p.q = q, p.qs = s, p.y = y, p.ldy = ldy;
+    p.n = w.n, p.k = w.k;
     return p;
 }
 n4::PN grouped(const GemmGroup* groups, int n, int k, const int* tiles, const uint8_t* q, const uint8_t* s, const int* gather) {
@@ -112,9 +150,63 @@ n4::PN grouped(const GemmGroup* groups, int n, int k, const int* tiles, const ui
     p.groups = groups, p.tiles = tiles, p.gather = gather, p.q = q, p.qs = s, p.n = n, p.k = k;
     return p;
 }
-int row_tiles(int rows) { return (rows + Tile128x256::R - 1) / Tile128x256::R; }
+int row_tiles(int rows) { return (rows + Tile::R - 1) / Tile::R; }
 
 }  // namespace
+
+void n4_maps(const uint8_t* nib, const uint8_t* scl, int n, int k, N4Maps* to) {
+    static_assert(sizeof(N4Maps) == 2 * sizeof(CUtensorMap));
+    CUtensorMap* const m = reinterpret_cast<CUtensorMap*>(to);
+    matrix_maps(m, m + 1, nib, scl, n, k);
+}
+
+int stream_number(cudaStream_t st) {
+    static std::atomic<cudaStream_t> seen[kStreamNumbers];
+    for (int i = 1; i < kStreamNumbers && st; ++i) {   // 0: the default stream
+        cudaStream_t e = nullptr;
+        if (seen[i].compare_exchange_strong(e, st) || e == st) return i;
+    }
+    return 0;
+}
+
+// Experts with many tiles cost a block of row tiles (n4::PN::rb) one matrix from memory, experts with one tile eight, and
+// the small ones came in runs: whole blocks of them, which all SMs then read at memory's pace, and others with no copies
+// to wait for. So every block gets its share of the small ones, whole, and is filled up with a piece of a large one.
+void n4_order_tiles(std::vector<int>& tiles) {
+    struct Expert {
+        int first, n;
+    };
+    static thread_local std::vector<Expert> ex;
+    static thread_local std::vector<int> out;
+    ex.clear(), out.clear();
+    const int total = static_cast<int>(tiles.size()) / 3;
+    for (int i = 0; i < total; ++i) {
+        if (i && tiles[3 * i] == tiles[3 * i - 3]) ++ex.back().n;
+        else ex.push_back({i, 1});
+    }
+    std::stable_sort(ex.begin(), ex.end(), [](const Expert& a, const Expert& b) { return a.n > b.n; });
+    const int blocks = (total + kRowBlock - 1) / kRowBlock;
+    size_t lo = 0, hi = ex.size();   // the largest and, behind it, the smallest that are left
+    int done = 0;
+    const int all = static_cast<int>(ex.size());
+    auto take = [&](Expert& e, int n) {
+        out.insert(out.end(), tiles.begin() + 3 * e.first, tiles.begin() + 3 * (e.first + n));
+        e.first += n, e.n -= n;
+        return n;
+    };
+    for (int b = 0; b < blocks; ++b) {
+        int room = std::min(kRowBlock, total - b * kRowBlock);
+        for (; hi > lo + 1 && (done + 1) * blocks <= all * (b + 1) && ex[hi - 1].n < room; ++done) {
+            --hi;
+            room -= take(ex[hi], ex[hi].n);
+        }
+        while (room > 0 && lo < hi) {
+            room -= take(ex[lo], std::min(room, ex[lo].n));
+            if (ex[lo].n == 0) ++lo, ++done;
+        }
+    }
+    tiles = out;
+}
 
 void n4_quant_rows(const __half* x, int ldx, int rows, int k, uint8_t* q, uint8_t* s, cudaStream_t st) {
     quant_rows_kernel<<<(rows + 7) / 8, 256, 0, st>>>(x, ldx, rows, k, q, s);
@@ -123,35 +215,35 @@ void n4_quant_rows(const __half* x, int ldx, int rows, int k, uint8_t* q, uint8_
 void gemm_r8_n4(const R8& w, const uint8_t* q, const uint8_t* s, int rows, void* y, int ldy, GemmEpi epi, cudaStream_t st,
                 int terms) {
     if (rows <= 0) return;
-    const n4::PN p = dense(w, q, s, rows, y, ldy);
-    if (epi == GemmEpi::store_f16) launch<GemmEpi::store_f16, false, false>(p, row_tiles(rows), terms, st);
-    else if (epi == GemmEpi::add_f32) launch<GemmEpi::add_f32, false, false>(p, row_tiles(rows), terms, st);
-    else launch<GemmEpi::store_f32, false, false>(p, row_tiles(rows), terms, st);
+    n4::PN p = dense(w, q, s, y, ldy);
+    if (epi == GemmEpi::store_f16) launch<GemmEpi::store_f16, false, false>(p, row_tiles(rows), rows, terms, st);
+    else if (epi == GemmEpi::add_f32) launch<GemmEpi::add_f32, false, false>(p, row_tiles(rows), rows, terms, st);
+    else launch<GemmEpi::store_f32, false, false>(p, row_tiles(rows), rows, terms, st);
 }
 
 void gemm_r8_n4_q(const R8& w, const uint8_t* q, const uint8_t* s, int rows, uint8_t* q_out, uint8_t* s_out, cudaStream_t st,
                   int terms) {
     if (rows <= 0) return;
-    n4::PN p = dense(w, q, s, rows, q_out, w.n);
+    n4::PN p = dense(w, q, s, q_out, w.n);
     p.ys = s_out;
-    launch<GemmEpi::relu2_f16, false, true>(p, row_tiles(rows), terms, st);
+    launch<GemmEpi::relu2_f16, false, true>(p, row_tiles(rows), rows, terms, st);
     fix_kernel<<<(rows + 7) / 8, 256, 0, st>>>(s_out, rows, w.n);
 }
 
 void gemm_r8_n4_out(const R8& w, const uint8_t* q, const uint8_t* s, int rows, uint8_t* q_out, uint8_t* s_out, cudaStream_t st,
                     int terms) {
     if (rows <= 0) return;
-    n4::PN p = dense(w, q, s, rows, q_out, w.n);
+    n4::PN p = dense(w, q, s, q_out, w.n);
     p.ys = s_out;
-    launch<GemmEpi::store_f16, false, true>(p, row_tiles(rows), terms, st);
+    launch<GemmEpi::store_f16, false, true>(p, row_tiles(rows), rows, terms, st);
 }
 
 void gemm_r8_n4_split(const R8& w, const uint8_t* q, const uint8_t* s, int rows, __half* y, int ldy, int nsplit, float* y2,
                       int ldy2, cudaStream_t st, int terms) {
     if (rows <= 0) return;
-    n4::PN p = dense(w, q, s, rows, y, ldy);
+    n4::PN p = dense(w, q, s, y, ldy);
     p.y2 = y2, p.ldy2 = ldy2, p.nsplit = nsplit;
-    launch<GemmEpi::store_f16, false, false>(p, row_tiles(rows), terms, st);
+    launch<GemmEpi::store_f16, false, false>(p, row_tiles(rows), rows, terms, st);
 }
 
 void gemm_r8_grouped_n4(const GemmGroup* groups_dev, int n, int k, const int* tiles_dev, int ntiles, const uint8_t* q,
@@ -159,7 +251,7 @@ void gemm_r8_grouped_n4(const GemmGroup* groups_dev, int n, int k, const int* ti
     if (ntiles <= 0) return;
     n4::PN p = grouped(groups_dev, n, k, tiles_dev, q, s, gather_dev);
     p.y = y, p.ldy = ldy;
-    launch<GemmEpi::store_f16, true, false>(p, ntiles, terms, st);
+    launch<GemmEpi::store_f16, true, false, true>(p, ntiles, 0, terms, st);
 }
 
 void gemm_r8_grouped_n4_q(const GemmGroup* groups_dev, int n, int k, const int* tiles_dev, int ntiles, const uint8_t* q,
@@ -168,17 +260,16 @@ void gemm_r8_grouped_n4_q(const GemmGroup* groups_dev, int n, int k, const int* 
     if (ntiles <= 0) return;
     n4::PN p = grouped(groups_dev, n, k, tiles_dev, q, s, gather_dev);
     p.y = q_out, p.ys = s_out, p.ldy = n;
-    launch<GemmEpi::relu2_f16, true, true>(p, ntiles, terms, st);
+    launch<GemmEpi::relu2_f16, true, true, true>(p, ntiles, 0, terms, st);
     fix_kernel<<<(rows + 7) / 8, 256, 0, st>>>(s_out, rows, n);
 }
 
 void gemm_r8_grouped_n4_out(const GemmGroup* groups_dev, int n, int k, const int* tiles_dev, int ntiles, const uint8_t* q,
-                            const uint8_t* s, const int* gather_dev, uint8_t* q_out, uint8_t* s_out, cudaStream_t st,
-                            int terms) {
+                            const uint8_t* s, int rows, uint8_t* q_out, uint8_t* s_out, cudaStream_t st, int terms) {
     if (ntiles <= 0) return;
-    n4::PN p = grouped(groups_dev, n, k, tiles_dev, q, s, gather_dev);
+    n4::PN p = grouped(groups_dev, n, k, tiles_dev, q, s, nullptr);
     p.y = q_out, p.ys = s_out, p.ldy = n;
-    launch<GemmEpi::store_f16, true, true>(p, ntiles, terms, st);
+    launch<GemmEpi::store_f16, true, true>(p, ntiles, rows, terms, st);
 }
 
 }  // namespace fp4::nh

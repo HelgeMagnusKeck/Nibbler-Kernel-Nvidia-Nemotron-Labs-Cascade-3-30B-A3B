@@ -4,7 +4,14 @@
 if(CASCADE3_MACHINE STREQUAL "n1x")
     set(FP4_NH_CORES cpu_moe_none.cpp step.h step.cuh step.cu rows.h rows.cu)   # and the steps of 1 to 8 rows as PDL chains
     # machine.h kRowSteps; their blocks take 64 KB of shared memory, the laptop's GPU has 48
-    set(FP4_NH_VERIFY verify.cu slots.h slots.cu batch.h batch.cpp dflash/many_k.h dflash/many.cu)
+    set(FP4_NH_VERIFY verify.cu slots.h slots.cu batch.h batch.cpp dflash/many_k.h dflash/many.cu dflash/screen_k.h dflash/screen.cu kv_memory.h kv_memory.cpp)
+    # a file as a constant: dflash/screen_k.h
+    set(directions ${CMAKE_CURRENT_SOURCE_DIR}/dflash/head_directions.bin)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${directions})
+    file(READ ${directions} hex HEX)
+    string(REGEX REPLACE "(..)(..)(..)(..)(..)(..)(..)(..)" "0x\\8\\7\\6\\5\\4\\3\\2\\1,\n" hex "${hex}")
+    file(CONFIGURE OUTPUT head_directions.cpp CONTENT "#include \"nh/dflash/screen_k.h\"\nconst uint64_t fp4::nh::df::kHeadDirections[] = {\n${hex}};\n" @ONLY)
+    list(APPEND FP4_NH_VERIFY ${CMAKE_CURRENT_BINARY_DIR}/head_directions.cpp)
 else()
     set(FP4_NH_CORES cpu_moe.cpp)
     if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")

@@ -2,7 +2,7 @@
 // kernels run one after another (kernels.cu): a product of made-up numbers down to the smallest; the same prompt, the same tokens, every step's logits compared, then the
 // states where something else needs them while the chain has not stored them (a snapshot, a verify step); then both
 // forms' speeds in turn. Needs the checkpoint (tests/devdirs.h).
-// nh_step_tests [<ids file> [tokens [speed rounds [tokens of Model::profile, both forms]]]]; about 30 s.
+// nh_step_tests [<ids file> [tokens [speed rounds [tokens of Model::profile, both forms [context]]]]]; about 30 s.
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -75,18 +75,21 @@ bool decode(nh::Model& m, const std::vector<int32_t>& prompt, int tokens, bool k
 }
 
 // step.cu's product scales its numbers, which loses the smallest unless it notices them: x += W in for inputs of every
-// size against kernels.cu's gemv_r8.
-void test_product() {
+// size against kernels.cu's gemv_r8; eight: a matrix in 8 bits against the products with its two halves.
+void test_product(bool eight) {
     const int n = nh::kHidden, k = nh::kQDim;
     std::mt19937 rng(7);
-    std::vector<uint8_t> w(nh::r8_bytes(n, k));
-    for (size_t i = 0; i < w.size(); ++i) w[i] = static_cast<uint8_t>(i < nh::r8_nib_bytes(n, k) ? rng() : rng() % 0x68);
+    std::vector<uint8_t> w(nh::r8x2_bytes(n, k));
+    for (size_t i = 0; i < w.size(); ++i)
+        w[i] = static_cast<uint8_t>(i < nh::r8_nib_bytes(n, k) || i >= nh::r8_bytes(n, k) ? rng() : rng() % 0x68);
     uint8_t* dw = nullptr;
     float *dx = nullptr, *dy = nullptr;
     cudaStream_t s = nullptr;
     if (cudaMalloc(&dw, w.size()) || cudaMalloc(&dx, k * 4) || cudaMalloc(&dy, n * 4) || cudaStreamCreate(&s)) return check(false, "memory");
     cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
-    const nh::R8 m{dw, dw + nh::r8_nib_bytes(n, k), 0.0123f, n, k};
+    const nh::R8 half{dw, dw + nh::r8_nib_bytes(n, k), 0.0123f, n, k};
+    nh::R8 m = half;
+    if (eight) m.rest = dw + nh::r8_bytes(n, k);
     int differ = 0;
     constexpr int kRuns = 40;
     for (int run = 0; run < kRuns; ++run) {
@@ -102,14 +105,16 @@ void test_product() {
         for (int form = 0; form < 2; ++form) {
             cudaMemcpy(dx, x.data(), k * 4, cudaMemcpyHostToDevice);
             cudaMemcpy(dy, y0.data(), n * 4, cudaMemcpyHostToDevice);
-            if (form == 0) nh::gemv_r8(m, dx, k, dy, n, 1, nh::Epi::add, s);
-            else nh::step_o_proj(m, dx, dy, nh::step_ahead(m), s);
+            if (form == 0) {
+                nh::gemv_r8(half, dx, k, dy, n, 1, nh::Epi::add, s);
+                if (eight) nh::gemv_r8(nh::r8_rest(m), dx, k, dy, n, 1, nh::Epi::add, s);
+            } else nh::step_o_proj(m, dx, dy, nh::step_ahead(m), s);
             cudaStreamSynchronize(s);
             cudaMemcpy(y[form].data(), dy, n * 4, cudaMemcpyDeviceToHost);
         }
         differ += std::memcmp(y[0].data(), y[1].data(), n * 4) != 0;
     }
-    check(differ == 0 && cudaGetLastError() == cudaSuccess, std::format("{} products, inputs from 2^-149 to 2^12: {} differ", kRuns, differ));
+    check(differ == 0 && cudaGetLastError() == cudaSuccess, std::format("{} products in {} bits, inputs from 2^-149 to 2^12: {} differ", kRuns, eight ? 8 : 4, differ));
     cudaStreamDestroy(s);
     cudaFree(dw), cudaFree(dx), cudaFree(dy);
 }
@@ -122,7 +127,8 @@ int main(int argc, char** argv) {
 #else
     fp4::sys::raise_thread();
 #endif
-    test_product();
+    test_product(false);
+    test_product(true);
     std::string path = __FILE__;
     path = path.substr(0, path.find_last_of("/\\") + 1) + "../spec/rewrite.ids";
     if (argc > 1) path = argv[1];
@@ -139,7 +145,8 @@ int main(int argc, char** argv) {
     if (prompt.empty()) { std::printf("FAIL  cannot read %s\n", path.c_str()); return 1; }
     nh::ModelOptions opt;
     opt.dir = model::dev_model_dir();
-    opt.max_ctx = 32768;
+    opt.out8 = model::dev_outputs_8bit();
+    opt.max_ctx = argc > 5 ? std::atoi(argv[5]) : 32768;
     opt.verbose = false;
     if (auto d = nibbler::gpu::start(); !d) return std::printf("FAIL  %s\n", d.error().message.c_str()), 1;
     auto lm = nh::Model::load(opt);

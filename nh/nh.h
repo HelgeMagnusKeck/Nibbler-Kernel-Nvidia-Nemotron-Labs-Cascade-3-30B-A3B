@@ -44,13 +44,24 @@ constexpr uint64_t r8_nib_bytes(int n, int k) { return uint64_t(n / 8) * (k / 16
 constexpr uint64_t r8_scl_bytes(int n, int k) { return uint64_t(n / 8) * (k / 16) * kR8Scales; }
 constexpr uint64_t r8_bytes(int n, int k) { return r8_nib_bytes(n, k) + r8_scl_bytes(n, k); }
 
+// A matrix in 8 bits is two of these: the second has what the first leaves of every value, as nibbles in the same layout
+// under the same block scales, its global scale kR8Rest times the first's. So
+//   value = (e2m1(nibble) + kR8Rest * e2m1(second nibble)) * e4m3(scale) * gscale
+// and every product for 4-bit matrices computes it by adding up both. Seven steps of the second between two of the first:
+// 7 e2m1 + e2m1 are 7 bits, which times a scale's 4 are still exact in FP16 (verify.cu).
+inline constexpr float kR8Rest = 1.0f / 7.0f;
+constexpr uint64_t r8x2_bytes(int n, int k) { return r8_bytes(n, k) + r8_nib_bytes(n, k); }
+
 struct R8 {
     const uint8_t* nib = nullptr;   // r8_nib_bytes(n, k) bytes
     const uint8_t* scl = nullptr;   // r8_scl_bytes(n, k) bytes
     float gscale = 0.0f;
     int n = 0, k = 0;
     const uint8_t* top = nullptr;   // laptop: the largest scale of each row, for the form in whole numbers (gemm_i8.h)
+    const uint8_t* rest = nullptr;  // a matrix in 8 bits: the second nibbles, r8_nib_bytes(n, k) bytes
 };
+// The second matrix of one in 8 bits.
+constexpr R8 r8_rest(const R8& w) { return {w.rest, w.scl, w.gscale * kR8Rest, w.n, w.k, w.top}; }
 
 inline constexpr uint64_t kExpertUpBytes = r8_bytes(kInter, kHidden);     // 2,806,272
 inline constexpr uint64_t kExpertDownBytes = r8_bytes(kHidden, kInter);   // 2,806,272

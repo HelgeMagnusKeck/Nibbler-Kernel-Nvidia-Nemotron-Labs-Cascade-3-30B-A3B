@@ -32,7 +32,7 @@ namespace {
 
 int usage() {
     std::fprintf(stderr,
-                 "cascade3_nh_run [--dir <checkpoint>] [--stats routing_stats.json] [--ctx N] [--budget-mib N] [--reserve-mib N] [--no-hint] [--no-adapt] [--adapt-spares N] [--adapt-half-life T] [--adapt-margin M] [--f32-sums] [--f8 | --i8 | --no-f8] [--exact <parts>] [--no-pv16] [--no-kv8] [--no-k8attn] [--moe4] [--attn4] [--prefill-rows N] [--prefill-min N] [--prefill-slots N] [--prefill-batch-rows N]\n"
+                 "cascade3_nh_run [--dir <checkpoint>] [--stats routing_stats.json] [--ctx N] [--budget-mib N] [--reserve-mib N] [--no-hint] [--no-adapt] [--adapt-spares N] [--adapt-half-life T] [--adapt-margin M] [--f32-sums] [--f8 | --i8 | --no-f8] [--exact <parts>] [--no-pv16] [--no-kv8] [--no-k8attn] [--moe4] [--attn4] [--out8] [--prefill-rows N] [--prefill-min N] [--prefill-slots N] [--prefill-batch-rows N]\n"
                  "       [--prefill-sub-rows N] [--prefill-cpu-rows N] [--stream-frac F]\n"
                  "       (--ids <file of token ids> | --tokens <id,id,...>) [-n <decode tokens>] [--logits <out.bin>]\n"
                  "       [--bench <ids>,<ids>,... [--save-ids <prefix>]] [--rows-bench <steps> [--rows <n>,<n>,...] [--verify-prof]] [--follow <reply ids> [--at <place>]] [--parts <ids>=<reply>,... [--sets <parts>,...]] [--steer <file> [--sets <parts>,...]] (with --spec N: written with drafts)\n"
@@ -537,6 +537,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(a, "--i8")) opt.prompt_f8 = opt.prompt_i8 = true;
         else if (!std::strcmp(a, "--moe4")) opt.prompt_moe4 = true;
         else if (!std::strcmp(a, "--attn4")) opt.prompt_attn4 = true;
+        else if (!std::strcmp(a, "--out8")) opt.out8 = true;
         else if (!std::strcmp(a, "--no-pv16")) opt.prompt_pv16 = false;
         else if (!std::strcmp(a, "--no-kv8")) opt.kv8 = false;
         else if (!std::strcmp(a, "--no-k8attn")) opt.prompt_k8 = false;

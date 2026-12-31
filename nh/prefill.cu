@@ -11,6 +11,7 @@
 
 #ifdef CASCADE3_N1X
 #include "nh/gemm/n4.cuh"
+#include "nh/machine.h"
 #endif
 
 namespace fp4::nh {
@@ -1169,10 +1170,15 @@ __global__ void add_done_rows_kernel(float* __restrict__ x, const MoeDone* done)
 }
 
 #ifdef CASCADE3_N1X
-// ssd_rows_kernel on fp16 with x's convolution (conv_run_kernel's values) made where x is staged: x crosses the memory
-// once instead of three times. B and C, which 8 heads share, come from conv_run_kernel, copied to the tiles by
-// cp.async while the chunk before computes; x' is scaled in registers. Two tiles of each, by chunk parity. The bits of
-// the two kernels it replaces; 8,192 rows (nh_ssd_tests, with B's and C's convolution): 1,107 us instead of 1,660.
+// ssd_rows_kernel on fp16 with the convolution (conv_run_kernel's values) made where its outputs are staged: x crosses
+// the memory once instead of three times, and B and C, which 8 heads share, not at all. Each of a group's 8 heads
+// convolves 32 of the 256 channels and leaves them in a ring of a few chunks that never leaves L2; all 8 copy the whole
+// chunk from there. Two tiles of B, C and x, by chunk parity; x' is scaled in registers.
+// Eight warps a head: four compute the chunk at hand, four prepare the next one meanwhile (a block works at the pace of
+// its warps' latencies: with four doing both in turn an SM issues in under half of its clocks). The bits of the two
+// kernels it replaces.
+// The heads wait for each other, so all of them have to run at once: they do, two to an SM, as long as no second launch
+// from another stream takes part of the SMs and waits likewise. The prompt path has one stream.
 __device__ __forceinline__ uint32_t ssd_scale2(uint32_t u, float2 f) {
     const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&u));
     return ssd_h2(v.x * f.x, v.y * f.y);
@@ -1186,31 +1192,39 @@ __device__ __forceinline__ float ssd_silu(float v) {
     const float o = v * r;
     return fmaf(fmaf(-q, o, v), r, o);
 }
-__global__ void __launch_bounds__(kSsdThreads, 2) conv_ssd_kernel(const float* __restrict__ a, const float* __restrict__ d,
+constexpr int kBcRing = 4 * kSsdT;   // rows of the ring of B and C: the first of xbc's
+static_assert(kMHeads <= 2 * kSMs);
+// By stream (stream_number) and warp: the chunks of B and C a warp has put into the ring, over all launches so far.
+__device__ uint32_t ssd_made[kStreamNumbers][kMHeads * 4];
+__global__ void __launch_bounds__(2 * kSsdThreads, 2) conv_ssd_kernel(const float* __restrict__ a, const float* __restrict__ d,
                                                                   const float* __restrict__ dt_bias, const float* __restrict__ dtp,
                                                                   int ldt, const float* __restrict__ conv_w,
                                                                   const float* __restrict__ conv_b, const __half* __restrict__ zx,
                                                                   const float* __restrict__ conv_state, __half* __restrict__ xbc,
-                                                                  int n, float* __restrict__ ssm) {
+                                                                  int n, float* __restrict__ ssm, int stream, uint32_t made0) {
     __shared__ __align__(16) __half sC[2][kSsdT][kSsdRB];
     __shared__ __align__(16) __half sB[2][kSsdT][kSsdRB];
     __shared__ __align__(16) __half sX[2][kSsdT][kSsdRX];
     __shared__ __align__(16) __half sG[kSsdT][kSsdRG];
+    __shared__ __align__(16) __half sZ[4][11][32];   // a warp's rows of B's and C's channels before the convolution
     __shared__ float sDt[2][kSsdT], sAc[2][kSsdT], sF[2][kSsdT];   // sF: dt e^(acum_end - acum_s)
     const int h = blockIdx.x, g = h / (kMHeads / kMGroups);
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gr = lane >> 2, t4 = lane & 3;
+    const int tid = threadIdx.x % kSsdThreads, warp = tid >> 5, lane = tid & 31, gr = lane >> 2, t4 = lane & 3;
     const int mi = lane >> 3, r8 = lane & 7;   // ldmatrix: lane l addresses row l & 7 of matrix l >> 3
+    const bool front = threadIdx.x >= kSsdThreads;   // the warps that prepare the next chunk
     const float ah = a[h], dh = d[h], db = dt_bias[h];
     constexpr float kSs = 0x1p-6f, kSsInv = 0x1p6f;
     // S[j]: states 8j + 2 t4 (+1) of dims 16 warp + gr (c0, c1) and + 8 (c2, c3)
     float S[16][4];
     float* sp = ssm + static_cast<size_t>(h) * kMHeadDim * kMState;
     const int p0 = 16 * warp + gr;
+    if (!front) {
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const float2 u = *reinterpret_cast<const float2*>(sp + p0 * kMState + 8 * j + 2 * t4);
-        const float2 v = *reinterpret_cast<const float2*>(sp + (p0 + 8) * kMState + 8 * j + 2 * t4);
-        S[j][0] = u.x, S[j][1] = u.y, S[j][2] = v.x, S[j][3] = v.y;
+        for (int j = 0; j < 16; ++j) {
+            const float2 u = *reinterpret_cast<const float2*>(sp + p0 * kMState + 8 * j + 2 * t4);
+            const float2 v = *reinterpret_cast<const float2*>(sp + (p0 + 8) * kMState + 8 * j + 2 * t4);
+            S[j][0] = u.x, S[j][1] = u.y, S[j][2] = v.x, S[j][3] = v.y;
+        }
     }
     // dt and the decays' running sum of the chunk at row c0 (rows past n: dt 0, no decay), by warp 0. raw: its dt before
     // the softplus, loaded a chunk earlier.
@@ -1234,7 +1248,7 @@ __global__ void __launch_bounds__(kSsdThreads, 2) conv_ssd_kernel(const float* _
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int row = warp + 4 * i, pc = lane & 15;
-            const __half* const from = xbc + static_cast<size_t>(min(c0 + row, n - 1)) * kMConv + kMInner + g * kMState + 8 * pc;
+            const __half* const from = xbc + static_cast<size_t>(min(c0 + row, n - 1) % kBcRing) * kMConv + kMInner + g * kMState + 8 * pc;
             const uint32_t to = (b * kSsdT + row) * kSsdRB * 2 + 16 * pc;
             if (lane < 16) n4::cp16(bB + to, from, 16);
             else n4::cp16(bC + to, from + kMGroups * kMState, 16);
@@ -1282,6 +1296,61 @@ __global__ void __launch_bounds__(kSsdThreads, 2) conv_ssd_kernel(const float* _
             *reinterpret_cast<uint32_t*>(&sX[b][8 * warp + r][2 * lane]) = ssd_h2(o[0], o[1]);
         }
     };
+    // B's and C's convolution: the head's 32 channels, lane l the l-th of them, warp w the rows 8 w .. 8 w + 7 of a chunk
+    const int part = h % (kMHeads / kMGroups);
+    const int bc0 = (part >> 2) * kMGroups * kMState + g * kMState + (part & 3) * 32, bc = kMInner + bc0 + lane;
+    float bw[4] = {}, bb = 0.0f;
+    if (front) {
+        const float4 v = *reinterpret_cast<const float4*>(conv_w + static_cast<size_t>(bc) * 4);
+        bw[0] = v.x, bw[1] = v.y, bw[2] = v.z, bw[3] = v.w, bb = conv_b[bc];
+    }
+    // their rows by cp.async: loads into registers that a stage of other work follows would hold on to the scoreboard
+    const uint32_t bZ = ssd_smem(sZ[warp]);
+    auto load_bc = [&](int c0) {
+        if (c0 >= n) return;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int p = lane + 32 * i, t = min(max(c0 + 8 * warp - 3 + (p >> 2), 0), n - 1);
+            if (p < 44) n4::cp16(bZ + 16 * p, zx + static_cast<size_t>(t) * kMInProj + kMInner + kMInner + bc0 + 8 * (p & 3), 16);
+        }
+        n4::cp_commit();
+    };
+    uint32_t* const told = &ssd_made[stream][ssd_held(h * 4 + warp)];   // not under `lane == 0`: CUDA 13.0 then takes tid >> 5 as exact everywhere
+    auto make_bc = [&](int c0) {
+        if (c0 >= n) return;
+        n4::cp_wait<0>();
+        __syncwarp();
+        const __half* const z = &sZ[warp][0][lane];
+        float s0 = __half2float(z[0]), s1 = __half2float(z[32]), s2 = __half2float(z[64]);
+        if (c0 == 0 && warp == 0) {
+            const float* const st = conv_state + static_cast<size_t>(bc) * 3;
+            s0 = st[0], s1 = st[1], s2 = st[2];
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float cur = __half2float(z[(3 + r) * 32]);
+            const float y = bb + bw[0] * s0 + bw[1] * s1 + bw[2] * s2 + bw[3] * cur;
+            const int t = c0 + 8 * warp + r;
+            const __half o = __float2half_rn(ssd_silu(y));
+            if (t < n) xbc[static_cast<size_t>(t % kBcRing) * kMConv + bc] = o;
+            s0 = s1, s1 = s2, s2 = cur;
+        }
+        // The warp's rows are in L2: told to the group's others. A warp gets here with all its copies of the chunks up
+        // to the one before last done, and it saw every other warp get as far a chunk earlier: nobody still reads the
+        // rows overwritten above, 4 chunks back.
+        asm volatile("membar.gl;" ::: "memory");
+        if (lane == 0) asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" ::"l"(told), "r"(made0 + c0 / kSsdT + 1) : "memory");
+    };
+    // The group's 32 warps, a lane each. Asked once ahead, at a chunk's end. No acquire, which would empty L1: what is
+    // read next are copies, which go to L2 themselves and leave only after the branch here.
+    uint32_t made = 0;
+    auto ask_made = [&]() {
+        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(made) : "l"(&ssd_made[stream][g * 32 + lane]) : "memory");
+    };
+    auto wait_made = [&](int c0) {
+        const uint32_t want = made0 + c0 / kSsdT + 1;
+        while (!__all_sync(0xffffffffu, static_cast<int>(made - want) >= 0)) ask_made();
+    };
     // the lane's places in the tiles, for the ldmatrix below
     const int ma = mi & 1, mb = mi >> 1;
     constexpr uint32_t kTB = sizeof(sB) / 2, kTX = sizeof(sX) / 2;   // from tile 0 to tile 1
@@ -1291,27 +1360,39 @@ __global__ void __launch_bounds__(kSsdThreads, 2) conv_ssd_kernel(const float* _
     const uint32_t yX = ssd_held(ssd_smem(&sX[0][ma * 8 + r8][16 * warp + mb * 8]));
     const uint32_t uX = ssd_held(ssd_smem(&sX[0][mb * 8 + r8][16 * warp + ma * 8])), uB = ssd_held(ssd_smem(&sB[0][ma * 8 + r8][mb * 8]));
     if (n <= 0) return;
-    if (warp == 0) {
-        raw = load_dt(0);
-        decays(0, 0);
-        raw = load_dt(kSsdT);
+    auto prepare = [&](int c0, int b) {   // the chunk at row c0 into the tiles b; its x (rx) and dt (raw) were sent for before
+        make_bc(c0 + kSsdT);
+        wait_made(c0);
+        copy_bc(c0, b);
+        if (warp == 0) {
+            decays(c0, b);
+            raw = load_dt(c0 + kSsdT);
+        }
+        make_x(b, c0 == 0);
+        load_x(c0 + kSsdT);
+        n4::cp_wait<0>();
+        load_bc(c0 + 2 * kSsdT);
+        ask_made();
+    };
+    if (front) {
+        if (warp == 0) raw = load_dt(0);
+        load_x(0);
+        load_bc(0);
+        make_bc(0);
+        load_bc(kSsdT);
+        ask_made();
+        prepare(0, 0);
     }
-    copy_bc(0, 0);
-    load_x(0);
-    make_x(0, true);
-    n4::cp_wait<0>();
     __syncthreads();
+    if (front) {
+        for (int t0 = 0, cb2 = 0; t0 < n; t0 += kSsdT, cb2 ^= 1) {
+            if (t0 + kSsdT < n) prepare(t0 + kSsdT, cb2 ^ 1);
+            __syncthreads();
+        }
+        return;
+    }
     for (int t0 = 0, cb2 = 0; t0 < n; t0 += kSsdT, cb2 ^= 1) {
         const int rows = min(kSsdT, n - t0);
-        const bool more = t0 + kSsdT < n;
-        if (more) {   // the next chunk's loads fly while this one computes
-            copy_bc(t0 + kSsdT, cb2 ^ 1);
-            load_x(t0 + kSsdT);
-            if (warp == 0) {
-                decays(t0 + kSsdT, cb2 ^ 1);
-                raw = load_dt(t0 + 2 * kSsdT);
-            }
-        }
         const float* dts = sDt[cb2];
         const float* acs = sAc[cb2];
         const uint32_t oB = cb2 * kTB, oX = cb2 * kTX;
@@ -1337,7 +1418,7 @@ __global__ void __launch_bounds__(kSsdThreads, 2) conv_ssd_kernel(const float* _
                     *reinterpret_cast<uint32_t*>(&sG[t][s]) = ssd_h2(g0, g1);
                 }
         }
-        __syncthreads();
+        asm volatile("bar.sync 1, %0;" ::"n"(kSsdThreads) : "memory");   // these four warps
         // y for the warp's dims: G x (K = 32 rows) and C S^T (K = 128 states, S from the accumulators)
         float yi[2][2][4] = {}, ye[2][2][4] = {};
 #pragma unroll
@@ -1409,11 +1490,7 @@ __global__ void __launch_bounds__(kSsdThreads, 2) conv_ssd_kernel(const float* _
                 ssd_mma(S[2 * jj + 1], af, bf[2], bf[3]);
             }
         }
-        if (more) {
-            make_x(cb2 ^ 1, false);
-            n4::cp_wait<0>();
-            __syncthreads();   // this chunk's tiles are read, the next one's are full
-        }
+        __syncthreads();   // this chunk's tiles are read, the next one's are full
     }
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
@@ -1827,10 +1904,11 @@ void combine_norm_rows_n4(const CombineNorm& p, int n, cudaStream_t s) {
 void mamba_conv_ssd_rows(const MambaW& w, const __half* zx, const float* dt, int ldt, int n, float* conv_state, __half* xbc,
                          float* ssm_state, cudaStream_t s) {
     if (n <= 0) return;
-    constexpr int c0 = kMInner;   // B's and C's channels alone, by the plain kernel
-    conv_run_kernel<__half, __half><<<dim3((kMConv - c0) / 4 / kConvThreads, (n + kConvRun - 1) / kConvRun), kConvThreads, 0, s>>>(
-        w.conv_w + static_cast<size_t>(c0) * kConvK, w.conv_b + c0, zx + c0, conv_state + static_cast<size_t>(c0) * 3, xbc + c0, n);
-    conv_ssd_kernel<<<kMHeads, kSsdThreads, 0, s>>>(w.a, w.d, w.dt_bias, dt, ldt, w.conv_w, w.conv_b, zx, conv_state, xbc, n, ssm_state);
+    static uint32_t made[kStreamNumbers];   // ssd_made at the launch's start
+    const int k = stream_number(s);
+    conv_ssd_kernel<<<kMHeads, 2 * kSsdThreads, 0, s>>>(w.a, w.d, w.dt_bias, dt, ldt, w.conv_w, w.conv_b, zx, conv_state, xbc, n, ssm_state,
+                                                        k, made[k]);
+    made[k] += static_cast<uint32_t>((n + kSsdT - 1) / kSsdT);
     conv_state_kernel<__half><<<kMConv / 256, 256, 0, s>>>(zx, n, conv_state);
 }
 void gated_norm_rows_n4(const MambaW& w, const __half* zx, const __half* xbc, int n, uint8_t* q, uint8_t* sc, cudaStream_t s) {

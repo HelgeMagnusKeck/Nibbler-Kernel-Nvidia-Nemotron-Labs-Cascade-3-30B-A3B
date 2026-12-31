@@ -4,7 +4,7 @@
 // and are not multiples of the 32-row chunk, and twice in a row (the state carried into the second call); the same for
 // the fp16 form (xbc in fp16, y written back in fp16) against the same reference. Also times all three at 1024 rows.
 // On the N1X the scan with x's convolution inside (mamba_conv_ssd_rows) against convolution and scan one after the
-// other: the same bits.
+// other: the same bits in y and the states (it leaves no B and C behind).
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -100,13 +100,14 @@ bool fused(MambaW w, cudaStream_t s, std::mt19937& rng) {
                 CK(cudaMemcpy(st[f].data(), ds[f], ns * 4, cudaMemcpyDeviceToHost));
             }
             size_t bad[3] = {}, odd = 0;
-            for (size_t i = 0; i < nx; ++i) bad[0] += std::memcmp(&x[0][i], &x[1][i], 2) != 0, odd += !std::isfinite(__half2float(x[0][i]));
+            for (size_t i = 0; i < nx; ++i)
+                if (i % kMConv < static_cast<size_t>(kMInner)) bad[0] += std::memcmp(&x[0][i], &x[1][i], 2) != 0, odd += !std::isfinite(__half2float(x[0][i]));
             for (size_t i = 0; i < nc; ++i) bad[1] += std::memcmp(&c[0][i], &c[1][i], 4) != 0;
             for (size_t i = 0; i < ns; ++i) bad[2] += std::memcmp(&st[0][i], &st[1][i], 4) != 0;
             const bool good = !bad[0] && !bad[1] && !bad[2] && !odd;
             ok &= good;
             std::printf("%-5s convolution in the scan, rows %4d call %d: %zu of %zu outputs, %zu + %zu states differ, %zu not finite\n",
-                        good ? "PASS" : "FAIL", n, call + 1, bad[0], nx, bad[1], bad[2], odd);
+                        good ? "PASS" : "FAIL", n, call + 1, bad[0], static_cast<size_t>(n) * kMInner, bad[1], bad[2], odd);
         }
         if (n >= 1024) {
             cudaEvent_t e0, e1;

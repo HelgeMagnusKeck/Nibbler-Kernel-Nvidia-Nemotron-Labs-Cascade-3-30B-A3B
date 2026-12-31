@@ -170,7 +170,7 @@ struct CacheStatus {
     int64_t host_saves = 0, host_restores = 0;    // host tier: conversations copied to it and back
 };
 
-inline constexpr int kMaxSlots = 8;
+inline constexpr int kMaxSlots = 32;
 struct StatusSnapshot {
     uint64_t round = 0;
     int32_t total_slots = 0;
@@ -184,7 +184,7 @@ struct StatusSnapshot {
 struct Settings {
     nibbler::Turns* turns = nullptr;   // when other models are loaded beside this one: its turns on the GPU
     std::string model_dir;          // the checkpoint folder
-    std::string drafter_dir;        // the DFlash 2 drafter folder; empty: none
+    std::string drafter_dir;        // the drafter's folder, DFlash 2 or DSpark; empty: none
     int32_t max_context = 65536;
     int32_t slots = 1;              // rows; one row = one GPU stream
     double warm_hold_s = 30;        // seconds the GPU is kept at full clocks after a request (nh/warm.h: the next prompt
@@ -197,9 +197,13 @@ struct Settings {
                                     // several a step; the tokens do not change
     bool prompt_4bit = false;       // N1X: the expert layers' inputs in 4 bits while a prompt is read
                                     // (PrefillRunner::Sizes moe4)
+    bool outputs_8bit = false;      // N1X: the Mamba and attention layers' output matrices in 8 bits instead of 4
+                                    // (nh/model.h ModelOptions::out8)
     int32_t prompt_chunk = 0;       // largest prompt chunk in rows; 0: 16,384, each chunk streaming the cold experts once;
                                     // 8,192 leaves more VRAM for experts
     int32_t kv8 = 1;                // the conversation cache as 8-bit codes: 1 on, 0 off (16-bit)
+    bool kv_on_demand = false;      // N1X: a slot's K and V take GPU memory as the conversation grows
+                                    // (nh/model.h ModelOptions::kv_on_demand)
     int32_t copy_wide = -1;         // the most rows of a verify step for copies; -1: the most the machine takes; 0: up to 8
     int32_t snap_stride = 0;        // a resume point every this many tokens of a long read; 0: none
     double host_cache_gib = 0;      // the conversation cache's host tier: GiB of pinned RAM for the K and V of

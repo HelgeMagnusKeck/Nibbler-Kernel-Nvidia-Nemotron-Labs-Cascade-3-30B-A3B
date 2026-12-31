@@ -36,7 +36,7 @@ using namespace fp4::nh;
 
 namespace {
 
-constexpr int kMaxCtx = 70000;
+int kMaxCtx = 70000;   // --long: the longest context the kernel takes
 constexpr int kMostRows = std::max(kMaxRows, kVerifyRows);
 constexpr int kGqa = kQHeads / kKVHeads;
 // |err| <= atol + rtol |ref|: Q and P are rounded to FP16 at the mma inputs (2^-11 relative each)
@@ -100,7 +100,9 @@ void kv8_row(const float* x, uint8_t* codes, uint16_t* scales, uint16_t* dec) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool is_long = argc > 1 && std::strcmp(argv[1], "--long") == 0;
+    if (is_long) kMaxCtx = 1048576;
     const size_t cache_n = static_cast<size_t>(kMaxCtx) * kKVDim;
     const int ms = attn_max_splits(kMaxCtx);
     uint16_t *kc = nullptr, *vc = nullptr, *ks = nullptr, *vs = nullptr;
@@ -128,11 +130,18 @@ int main() {
     std::vector<float> row(kKVDim);
     Rng rng{0x9e3779b97f4a7c15ull};
     struct Case { int pos, rows; double qs; };
-    const Case cases[] = {{0, 1, 1}, {1, 1, 1}, {14, 1, 1}, {15, 1, 6}, {16, 2, 1}, {63, 1, 1}, {64, 1, 6},
+    const std::vector<Case> long_cases = {{600000, 1, 6}, {1048575, 1, 6}, {1048568, 8, 6}, {1048567, 9, 6}};
+    const std::vector<Case> short_cases = {{0, 1, 1}, {1, 1, 1}, {14, 1, 1}, {15, 1, 6}, {16, 2, 1}, {63, 1, 1}, {64, 1, 6},
                           {255, 1, 1}, {256, 1, 1}, {257, 3, 6}, {1000, 8, 1}, {1000, 8, 6}, {4095, 1, 1},
                           {4100, 5, 6}, {0, 8, 1}, {9, 7, 6}, {65000, 8, 1}, {69992, 8, 6},
                           {0, 64, 1}, {1, 9, 6}, {63, 16, 1}, {250, 17, 6}, {1000, 64, 6}, {4090, 33, 1}, {12000, 24, 6},
                           {69991, 9, 1}, {0, 128, 6}, {63, 97, 1}, {5000, 128, 1}};
+    const std::vector<Case>& cases = is_long ? long_cases : short_cases;
+    std::vector<float> values;   // --long: rows from random places of it, drawing every value would take minutes
+    if (is_long) {
+        values.resize(size_t{1} << 22);
+        for (float& x : values) x = static_cast<float>(rng.gauss());
+    }
     int failed = 0;
     for (const bool kv8 : {false, true})
     for (const Case& c : cases) {
@@ -158,6 +167,10 @@ int main() {
         };
         std::vector<float> kx(kKVDim), vx(kKVDim);
         for (int p = 0; p < c.pos; ++p) {
+            if (is_long) {
+                put(p, &values[rng.next() % (values.size() - kKVDim)], &values[rng.next() % (values.size() - kKVDim)]);
+                continue;
+            }
             const double sk = kv8 ? std::exp2(static_cast<int>(rng.next() % 9) - 4) : 1.0;
             for (int i = 0; i < kKVDim; ++i) {
                 kx[i] = static_cast<float>(sk * rng.gauss() * (kv8 && i % 37 == 0 ? 8.0 : 1.0));

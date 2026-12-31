@@ -12,3 +12,8 @@ foreach(name kernel_tests reopen_tests)
     target_link_libraries(cascade3_${name} PRIVATE cascade3_kernel_parts nib_grammar)
     target_compile_definitions(cascade3_${name} PRIVATE CASCADE3_TESTS="${CASCADE3_DIR}/tests/")
 endforeach()
+
+# train_data: no test: writes replies to many requests, several at once, and what a draft model reads of the model on
+# them: the data to train one with. GPU.
+add_executable(cascade3_train_data train_data.cpp)
+target_link_libraries(cascade3_train_data PRIVATE cascade3_kernel_parts nib_grammar)

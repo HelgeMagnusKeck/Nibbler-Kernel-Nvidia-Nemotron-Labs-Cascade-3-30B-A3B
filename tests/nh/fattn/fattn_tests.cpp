@@ -35,7 +35,7 @@ namespace {
 
 constexpr int kQ = 4096, kKV = 256, kLdq = 4608, kHeads = 32, kDim = 128, kGqa = 16;
 constexpr int kLdo = 4104;          // padded: a write past column 4095 shows
-constexpr int kMaxCtx = 70000;
+int kMaxCtx = 70000;        // --long: the longest context the kernel takes
 constexpr int kMaxN = 8192;
 // |err| <= atol + rtol |ref|: fp16 output rounding is 4.9e-4 |ref|, P in fp16 adds about as much; FP16 sums of P V
 // (attn_prefill_pv16) double the error.
@@ -154,9 +154,18 @@ int run_case(const Case& c, const Dev& d, const Dev8& d8, uint64_t seed) {
     const int ctx = c.p0 + c.n;
     // host values: cache rows 0..ctx-1 (the chunk's as appended from qkv), qkv rows
     std::vector<uint16_t> kh(static_cast<size_t>(ctx) * kKV), vh(kh.size()), qkv(static_cast<size_t>(c.n) * kLdq);
-    for (size_t i = 0; i < static_cast<size_t>(c.p0) * kKV; ++i) {
-        kh[i] = h_bits(static_cast<float>(rng.gauss()));
-        vh[i] = h_bits(static_cast<float>(rng.gauss()));
+    if (c.p0 <= 70000) {
+        for (size_t i = 0; i < static_cast<size_t>(c.p0) * kKV; ++i) {
+            kh[i] = h_bits(static_cast<float>(rng.gauss()));
+            vh[i] = h_bits(static_cast<float>(rng.gauss()));
+        }
+    } else {   // each row from a random place of a pool: half a billion draws would take most of a minute
+        std::vector<uint16_t> pool(size_t{1} << 22);
+        for (uint16_t& x : pool) x = h_bits(static_cast<float>(rng.gauss()));
+        for (size_t p = 0; p < static_cast<size_t>(c.p0); ++p) {
+            std::memcpy(&kh[p * kKV], &pool[rng.next() % (pool.size() - kKV)], kKV * 2);
+            std::memcpy(&vh[p * kKV], &pool[rng.next() % (pool.size() - kKV)], kKV * 2);
+        }
     }
     for (int t = 0; t < c.n; ++t) {
         uint16_t* r = qkv.data() + static_cast<size_t>(t) * kLdq;
@@ -179,15 +188,15 @@ int run_case(const Case& c, const Dev& d, const Dev8& d8, uint64_t seed) {
     std::vector<uint16_t> k8s(static_cast<size_t>(ctx) * 4), kdec(k8.size());
     std::vector<uint8_t> v8(k8.size());   // V the same way (attn_prefill_e4)
     std::vector<uint16_t> v8s(k8s.size()), vdec(k8.size());
-    {
+    parallel_for((ctx + 4095) / 4096, [&](int part) {
         std::vector<float> row(kKV);
-        for (int p = 0; p < ctx; ++p) {
+        for (int p = part * 4096; p < std::min(ctx, (part + 1) * 4096); ++p) {
             for (int i = 0; i < kKV; ++i) row[i] = h_float(kh[static_cast<size_t>(p) * kKV + i]);
             kv8_row(row.data(), &k8[static_cast<size_t>(p) * kKV], &k8s[static_cast<size_t>(p) * 4], &kdec[static_cast<size_t>(p) * kKV]);
             for (int i = 0; i < kKV; ++i) row[i] = h_float(vh[static_cast<size_t>(p) * kKV + i]);
             kv8_row(row.data(), &v8[static_cast<size_t>(p) * kKV], &v8s[static_cast<size_t>(p) * 4], &vdec[static_cast<size_t>(p) * kKV]);
         }
-    }
+    });
     CK(cudaMemset(d8.k8, 0xFF, static_cast<size_t>(kMaxCtx) * kKV));
     CK(cudaMemset(d8.ks, 0xFF, static_cast<size_t>(kMaxCtx) * 8));
     CK(cudaMemcpy(d8.k8, k8.data(), k8.size(), cudaMemcpyHostToDevice));
@@ -388,7 +397,9 @@ int kv8_case(int p0, int n, const Dev& d, const Dev8& d8, uint64_t seed) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool is_long = argc > 1 && std::strcmp(argv[1], "--long") == 0;
+    if (is_long) kMaxCtx = 1048576;
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // every line out at once, also when a time limit stops the run
     std::printf("fattn_tests: kv_append_rows + attn_prefill (f32) / attn_prefill_pv16 / attn_prefill_k8 against a double\n"
                 "reference, |err| <= %.0e + %.0e |ref| (f32), %.0e + %.0e |ref| (pv16, k8)\n",
@@ -409,7 +420,11 @@ int main() {
     CK(cudaMalloc(&d8.v4, fp4::nh::v4_bytes(kMaxCtx)));
     CK(cudaMalloc(&d8.v4s, fp4::nh::v4_scales(kMaxCtx) * 4));
 
-    const Case cases[] = {
+    const std::vector<Case> long_cases = {
+        {600000, 64, 6, 6, "64 rows after 600000 (split)"},
+        {1048000, 575, 6, 6, "575 rows up to 1048575 (split)"},
+    };
+    const std::vector<Case> short_cases = {
         {0, 1, 1, 0, "one row, fresh prompt"},
         {0, 7, 1, 0, "one partial row block"},
         {0, 100, 1, 0, "fresh, n % 8 = 4"},
@@ -429,15 +444,17 @@ int main() {
         {65000, 64, 6, 12, "64 rows after 65000 (split)"},
         {0, 8192, 6, 48, "fresh 8192 rows, peaked"},
     };
+    const std::vector<Case>& cases = is_long ? long_cases : short_cases;
     int failed = 0;
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     for (const Case& c : cases) {
         failed += run_case(c, d, d8, seed);
         seed = seed * 6364136223846793005ull + 1442695040888963407ull;
     }
-    const int kv8_cases[][2] = {{0, 1}, {0, 100}, {37, 77}, {4096, 513}, {65000, 64}};
+    const std::vector<std::pair<int, int>> kv8_cases =
+        is_long ? std::vector<std::pair<int, int>>{} : std::vector<std::pair<int, int>>{{0, 1}, {0, 100}, {37, 77}, {4096, 513}, {65000, 64}};
     for (const auto& kc : kv8_cases) {
-        failed += kv8_case(kc[0], kc[1], d, d8, seed);
+        failed += kv8_case(kc.first, kc.second, d, d8, seed);
         seed = seed * 6364136223846793005ull + 1442695040888963407ull;
     }
     CK(cudaFree(d8.k8));
@@ -451,6 +468,6 @@ int main() {
     CK(cudaFree(d.vc));
     CK(cudaFree(d.out));
     if (d.scratch) CK(cudaFree(d.scratch));
-    std::printf("%s: %d of %zu checks failed\n", failed ? "FAIL" : "PASS", failed, kVariants * std::size(cases) + std::size(kv8_cases));
+    std::printf("%s: %d of %zu checks failed\n", failed ? "FAIL" : "PASS", failed, kVariants * cases.size() + kv8_cases.size());
     return failed ? 1 : 0;
 }

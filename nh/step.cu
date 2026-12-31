@@ -285,14 +285,16 @@ __global__ void __launch_bounds__(256) settle_conv_kernel(const float* raw, int 
 
 // x += W in for 4096 inputs. Gated: in is y silu(z) through the group norm (gated_norm_kernel's sums: a group is 16 warps
 // of 32 values), computed here by every block; else the attention's output.
-template <bool Gated>
-__global__ void __launch_bounds__(kT) out_kernel(R8Dev w, const float* in, const float* gate, const float* norm_w, float* x, Ahead ah) {
+// In 8 bits (Eight) the group's second nibbles are the warp's next weights, and their product is added behind the first's.
+template <bool Gated, bool Eight>
+__global__ void __launch_bounds__(kT) out_kernel(R8Dev w, const uint8_t* rest, const float* in, const float* gate, const float* norm_w, float* x, Ahead ah) {
     static_assert(kW == kMGroups);
     pdl_trigger();
     __shared__ alignas(16) float sx[kMInner];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, group = blockIdx.x * kW + warp;
     const bool holds = (lane & 3) == 0;
-    auto f = feed<kMInner, 2>(group_at<kMInner>(w.nib, w.scl, group), lane);
+    auto part = [=](int i) { return group_at<kMInner>(Eight && i ? rest : w.nib, w.scl, group); };
+    Feed<kMInner, 2, decltype(part)> f(part, Eight ? 2 : 1, lane);
     f.start();
     float4 nw[4];
     if constexpr (Gated)
@@ -342,8 +344,10 @@ __global__ void __launch_bounds__(kT) out_kernel(R8Dev w, const float* in, const
         tiny = stage<kMInner>(in, sx);
     }
     tiny = __syncthreads_or(tiny);
-    const float v = f.run(0, sx, tiny, Fetch{ah, group, kHidden / 8, lane}) * w.gscale;
-    if (holds) *dst = v + old;
+    const Fetch ahead{ah, group, kHidden / 8, lane};
+    float v = f.run(0, sx, tiny, ahead) * w.gscale + old;
+    if constexpr (Eight) v = f.run(1, sx, tiny, ahead) * (w.gscale * kR8Rest) + v;
+    if (holds) *dst = v;
 }
 
 // W norm(x) for the attention's q, k, v and the head, whose launch also ends the step for StepSync.
@@ -568,13 +572,15 @@ void step_settle(const MambaW* m, const float* log, const float* raw, const Step
 }
 void step_out_proj(const R8& w, const MambaW& m, const float* y, const float* zs, float* x, const Ahead& next,
                    cudaStream_t s) {
-    launch_pdl(out_kernel<true>, dim3(kHidden / 8 / kW), kT, 0, s, dev(w), y, zs, m.norm_w, x, next);
+    launch_pdl(w.rest ? out_kernel<true, true> : out_kernel<true, false>, dim3(kHidden / 8 / kW), kT, 0, s, dev(w), w.rest, y, zs,
+               m.norm_w, x, next);
 }
 void step_qkv(const R8& w, const float* norm, const float* x, float* qkv, cudaStream_t s) {
     launch_pdl(hidden_kernel, dim3(kQKV / 8 / kW), kT, 0, s, dev(w), norm, x, qkv, nullptr);
 }
 void step_o_proj(const R8& w, const float* in, float* x, const Ahead& next, cudaStream_t s) {
-    launch_pdl(out_kernel<false>, dim3(kHidden / 8 / kW), kT, 0, s, dev(w), in, nullptr, nullptr, x, next);
+    launch_pdl(w.rest ? out_kernel<false, true> : out_kernel<false, false>, dim3(kHidden / 8 / kW), kT, 0, s, dev(w), w.rest, in,
+               nullptr, nullptr, x, next);
 }
 void step_moe_start(const uint16_t* router, const R8& sh_up, const float* norm, const float* x, float* xn, float* rlog,
                     float* shh, const StepSync& sync, int layer, const Ahead& next, cudaStream_t s) {

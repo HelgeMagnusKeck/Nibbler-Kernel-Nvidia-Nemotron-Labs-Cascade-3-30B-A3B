@@ -662,6 +662,7 @@ void gemm_r8(const R8& w, const __half* x, int ldx, int rows, void* y, int ldy, 
         launch<DenseCfg, false>(p, dim3(ntile, (rows + DenseCfg::bm - 1) / DenseCfg::bm), epi, acc, s);
     else
         launch<SmallCfg, false>(p, dim3(ntile, (rows + SmallCfg::bm - 1) / SmallCfg::bm), epi, acc, s);
+    if (w.rest) gemm_r8(r8_rest(w), x, ldx, rows, y, ldy, GemmEpi::add_f32, s, acc);   // 8 bits (kernels.h gemv_r8): Y in fp32
 }
 
 void gemm_r8_grouped(const GemmGroup* groups_dev, int n, int k, const int* tiles_dev, int ntiles, const __half* x,

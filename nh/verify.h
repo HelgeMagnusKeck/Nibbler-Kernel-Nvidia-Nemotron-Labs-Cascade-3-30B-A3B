@@ -62,7 +62,7 @@ struct SplitX {
     float* inv;   // [rows]
 };
 void split_rows(const float* x, int ldx, int k, int rows, const SplitX& out, cudaStream_t s);
-// w.n % 64 == 0.
+// w.n % 64 == 0. A matrix in 8 bits is one launch here.
 void split_gemm(const R8& w, const SplitX& x, int rows, float* y, int ldy, Epi epi, cudaStream_t s,
                 const VerifyCtl* ctl = nullptr, int half_rows = 0);
 

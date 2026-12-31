@@ -59,6 +59,8 @@ struct BatchPart {
     int kept = 0;                      // out: leading drafts that were right: it got them and one token more
 };
 
+static_assert(!kRowSteps || kBatchRows <= kVerifyRows);
+
 class SlotBatch {
 public:
     static Result<std::unique_ptr<SlotBatch>> create(const BatchCtx& ctx);

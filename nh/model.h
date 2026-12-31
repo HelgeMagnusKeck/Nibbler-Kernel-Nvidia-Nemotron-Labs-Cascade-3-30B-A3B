@@ -68,9 +68,13 @@ struct ModelOptions {
     // set and the verify graphs. RTX 4070: rewrite +3.2 %, edit +4.5 %, new code and prose within noise, reads
     // unchanged.
     bool lend = true;
-    std::filesystem::path draft_model;     // the DFlash 2 drafter's folder (dflash/dflash.h); empty: none
+    std::filesystem::path draft_model;     // the drafter's folder, DFlash 2 or DSpark (dflash/dflash.h); empty: none
+    bool out8 = false;                     // Mamba's out_proj and attention's o_proj in 8 bits instead of 4 (nh.h r8_rest):
+                                           // +160 MB, replies closer to the original model
     int slots = 1;                         // sequences kept side by side (Model::use, Model::batch), up to kMaxSlots:
                                            // each has max_ctx positions of K and V and its Mamba states. kRowSteps only
+    bool kv_on_demand = false;             // the slots' K and V take GPU memory as they grow (kv_memory.h), so that `slots`
+                                           // conversations of max_ctx need not all fit; Model::grow. kRowSteps only
     bool verbose = true;
 };
 
@@ -90,7 +94,7 @@ struct MemoryUse {
     // The GPU's one block, and the draft model's beside it; `device` is the sum of the parts.
     uint64_t dense = 0;                    // the matrices, vectors, routers and expert tables of all layers
     uint64_t experts = 0;                  // the routed experts' blocks (the adaptive set's spares counted in)
-    uint64_t kv = 0;                       // K and V for max_ctx positions, of every slot
+    uint64_t kv = 0;                       // K and V for max_ctx positions, of every slot; kv_on_demand: of one, which has to fit
     uint64_t states = 0;                   // the live sequences' Mamba states
     uint64_t prompt = 0;                   // the prompt path's workspace
     uint64_t work = 0;                     // decode's work buffers, the ids by position
@@ -103,7 +107,7 @@ struct MemoryUse {
     uint64_t embedding = 0;
     uint64_t cold_experts = 0;             // the routed experts the GPU does not hold
     uint64_t buffers = 0;                  // the prompt path's and the handoff's
-    uint64_t drafter_pinned = 0;           // the draft model's selector tables
+    uint64_t drafter_pinned = 0;           // the draft model's tables
     uint64_t staging = 0;                  // held during the load only, not in `pinned`
     uint64_t pinned = 0;                   // embedding + cold_experts + buffers + drafter_pinned
     int gpu_experts = 0, ram_experts = 0;
@@ -150,6 +154,16 @@ public:
     // load: slot 0) and is what it is with one slot: the same graphs, the same numbers. batch() leaves none chosen.
     int slots() const;
     Result<void> use(int slot);
+    // ModelOptions::kv_on_demand (without it a slot always has its memory): memory for the slot's positions below `upto`.
+    // false: there is no more, and the slot has what it had. The calls below ask by themselves and fail then; who can
+    // make room (give_back) asks before.
+    Result<bool> grow(int slot, int upto);
+    Result<void> give_back(int slot, int upto = 0);   // what the slot holds above `upto` positions
+    bool kv_on_demand() const;
+    uint64_t kv_limit() const;                        // bytes for all slots together
+    uint64_t kv_held(int slot) const;
+    uint64_t kv_bytes(int positions) const;           // what a slot with that many positions holds
+
     // One step for several of them, each with drafts or without, together a row count of batch_graph()'s. Part p
     // then got its first p.kept drafts and one token more: token i with its logprob is batch_sample(p.row0 + i).
     // Up to kMaxRows rows in total the numbers are those of step(), bit for bit.
@@ -180,6 +194,7 @@ public:
     // With ModelOptions::draft_model: the drafter's 7 tokens after the one returned last, each with its confidence.
     // Valid until the next call.
     bool has_drafter() const;
+    df::Form drafter_form() const;         // which of the two it is (dflash/dflash_k.h)
     Result<const df::Out*> draft();
     // The same for several slots in one pass, before a batch(): out[i] for slots[i].
     Result<void> draft(std::span<const int> slots, std::span<df::Out> out);
@@ -231,6 +246,9 @@ public:
     // after each of the given layers ([n][layers][2688], a drafter's taps) and the token the model chose next.
     Result<void> taps(std::span<const int32_t> ids, std::span<const int> layers, std::vector<float>& out,
                       std::vector<int32_t>& choice);
+    // From a fresh sequence: reads ids through the prompt path and keeps what the draft model reads of the model, per
+    // tap layer and position ([taps][n][2688] fp16): the data to train one with.
+    Result<void> prompt_taps(std::span<const int32_t> ids, std::vector<uint16_t>& out);
     // Times: cores' busy seconds and jobs served so far.
     double cpu_busy_seconds() const;
     uint64_t cpu_jobs() const;
