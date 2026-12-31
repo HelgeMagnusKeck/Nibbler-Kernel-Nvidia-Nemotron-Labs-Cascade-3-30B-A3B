@@ -136,6 +136,12 @@ __device__ __forceinline__ uint32_t hmul2(uint32_t a, uint32_t b) {
     asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
     return d;
 }
+// 7 a + b, in both halves
+__device__ __forceinline__ uint32_t seven2(uint32_t a, uint32_t b) {
+    uint32_t d;
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(0x47004700u), "r"(b));
+    return d;
+}
 __device__ __forceinline__ void mma(float (&c)[4], const uint4& a, uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
@@ -184,33 +190,40 @@ __global__ void __launch_bounds__(1024) split_rows_kernel(const float* __restric
 // A block of W warps for 64 weight rows (group64) and up to 8 S token rows: warp w takes the input blocks w, w + W, ...,
 // so that the block reads each weight group in one run (one warp per 64 rows, each reading alone: 200 GB/s against 240),
 // and the warps' sums meet in shared memory. xp: lane (g, t)'s inputs of token rows g, 8 + g, ...; out(token row, q, v)
-// gets weight rows 64 group64 + 16 t + 4 q + 0 .. 3.
-template <int S, int W, class Out>
-__device__ __forceinline__ void split_block(const uint8_t* __restrict__ nib, const uint8_t* __restrict__ scl, float gscale,
+// gets weight rows 64 group64 + 16 t + 4 q + 0 .. 3. Eight: with the second nibbles of a matrix in 8 bits (nh.h r8_rest),
+// both as one weight, 7 e2m1 + e2m1, still exact in FP16: twice the reading, the same products.
+template <int S, int W, bool Eight = false, class Out>
+__device__ __forceinline__ void split_block(const uint8_t* __restrict__ nib, const uint8_t* __restrict__ rest,
+                                            const uint8_t* __restrict__ scl, float gscale,
                                             int k, int group64, const uint4* const (&xp)[S], int nt,
                                             float4 (*part)[W][32], Out&& out) {
     const int kb = k / 16, lane = threadIdx.x & 31, wp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
     const int group = group64 * 8 + g;
     const uint4* pn = reinterpret_cast<const uint4*>(nib + static_cast<size_t>(group) * kb * kR8Block) + t;
+    const uint4* pr = Eight ? reinterpret_cast<const uint4*>(rest + static_cast<size_t>(group) * kb * kR8Block) + t : nullptr;
     const uint2* ps = reinterpret_cast<const uint2*>(scl + static_cast<size_t>(group) * kb * kR8Scales);
     float acc[S][8][4] = {};
 #pragma unroll 2
     for (int b = wp; b < kb; b += W) {
-        const uint4 w = __ldg(pn + 4 * b);
+        const uint4 w = __ldg(pn + 4 * b), w2 = Eight ? __ldg(pr + 4 * b) : make_uint4(0, 0, 0, 0);
         const uint2 sb = __ldg(ps + b);
         uint4 a[S];
 #pragma unroll
         for (int i = 0; i < S; ++i) a[i] = __ldg(xp[i] + 4 * b);
-        const uint32_t words[4] = {w.x, w.y, w.z, w.w};
+        const uint32_t words[4] = {w.x, w.y, w.z, w.w}, seconds[4] = {w2.x, w2.y, w2.z, w2.w};
 #pragma unroll
         for (int q = 0; q < 4; ++q) {   // gemm.cu dequant: value * 2^-8, exact in FP16
             const uint32_t v = words[q], sel = q * 0x0101u + 0x4040u;
             const uint32_t slo = hmul2(prmt(sb.x, 0, sel) << 7, 0x74007400u), shi = hmul2(prmt(sb.y, 0, sel) << 7, 0x74007400u);
+            const auto low = [](uint32_t p) { return ((p << 12) & 0x80008000u) | ((p << 9) & 0x0E000E00u); };
+            const auto high = [](uint32_t p) { return ((p << 8) & 0x80008000u) | ((p << 5) & 0x0E000E00u); };
             const uint32_t v0 = prmt(v, 0, 0x4140), v1 = prmt(v, 0, 0x4342);
-            const uint32_t l0 = hmul2(((v0 << 12) & 0x80008000u) | ((v0 << 9) & 0x0E000E00u), slo);
-            const uint32_t l1 = hmul2(((v1 << 12) & 0x80008000u) | ((v1 << 9) & 0x0E000E00u), slo);
-            const uint32_t h0 = hmul2(((v0 << 8) & 0x80008000u) | ((v0 << 5) & 0x0E000E00u), shi);
-            const uint32_t h1 = hmul2(((v1 << 8) & 0x80008000u) | ((v1 << 5) & 0x0E000E00u), shi);
+            uint32_t l0 = low(v0), l1 = low(v1), h0 = high(v0), h1 = high(v1);
+            if constexpr (Eight) {
+                const uint32_t r0 = prmt(seconds[q], 0, 0x4140), r1 = prmt(seconds[q], 0, 0x4342);
+                l0 = seven2(l0, low(r0)), l1 = seven2(l1, low(r1)), h0 = seven2(h0, high(r0)), h1 = seven2(h1, high(r1));
+            }
+            l0 = hmul2(l0, slo), l1 = hmul2(l1, slo), h0 = hmul2(h0, shi), h1 = hmul2(h1, shi);
 #pragma unroll
             for (int i = 0; i < S; ++i) {
                 mma(acc[i][q], a[i], l0, l1);
@@ -237,7 +250,7 @@ __device__ __forceinline__ void split_block(const uint8_t* __restrict__ nib, con
                 const float4 u = part[j][o][lane];
                 v.x += u.x, v.y += u.y, v.z += u.z, v.w += u.w;
             }
-            const float f = gscale * 256.0f;
+            const float f = gscale * (Eight ? 256.0f * kR8Rest : 256.0f);
             out(8 * (j / 4) + g, j % 4, make_float4(v.x * f, v.y * f, v.z * f, v.w * f));
         }
 }
@@ -245,9 +258,9 @@ __device__ __forceinline__ void split_block(const uint8_t* __restrict__ nib, con
 // The tensor core's FP32 sums are cut off, not rounded (the error grows with the number of steps, not with its root):
 // 8 warps, so few steps each. S 4 takes 210 registers, one block an SM.
 constexpr int kSplitWarps = 8;
-template <int S>
+template <int S, bool Eight>
 __global__ void __launch_bounds__(32 * kSplitWarps, S == 4 ? 1 : 2)
-split_gemm_kernel(const uint8_t* __restrict__ nib, const uint8_t* __restrict__ scl, float gscale, int k,
+split_gemm_kernel(const uint8_t* __restrict__ nib, const uint8_t* __restrict__ rest, const uint8_t* __restrict__ scl, float gscale, int k,
                   const uint4* __restrict__ x, const float* __restrict__ inv, int rows, float* __restrict__ y, int ldy, Epi epi,
                   const VerifyCtl* ctl, int half_rows) {
     constexpr int W = kSplitWarps;
@@ -258,7 +271,7 @@ split_gemm_kernel(const uint8_t* __restrict__ nib, const uint8_t* __restrict__ s
 #pragma unroll
     for (int i = 0; i < S; ++i) xp[i] = x + static_cast<size_t>(t0 + min(8 * i + g, nt - 1)) * (k / 4) + t;
     const int g64 = blockIdx.x;
-    split_block<S, W>(nib, scl, gscale, k, g64, xp, nt, part, [&](int tr, int q, float4 v) {
+    split_block<S, W, Eight>(nib, rest, scl, gscale, k, g64, xp, nt, part, [&](int tr, int q, float4 v) {
         const float f = inv[t0 + tr];
         v.x *= f, v.y *= f, v.z *= f, v.w *= f;
         float4* p = reinterpret_cast<float4*>(y + static_cast<size_t>(t0 + tr) * ldy + 64 * g64 + 16 * t) + q;
@@ -326,7 +339,7 @@ __device__ __forceinline__ void split_item(const R8Dev& m, const RowItem& it, co
         const int c = it.at[min(8 * i + g, it.n - 1)];
         xp[i] = x + static_cast<size_t>(kUp ? c / kTopK : c) * (k / 4) + t;
     }
-    split_block<S, W>(m.nib, m.scl, m.gscale, k, g64, xp, it.n, reinterpret_cast<float4(*)[W][32]>(part),
+    split_block<S, W>(m.nib, nullptr, m.scl, m.gscale, k, g64, xp, it.n, reinterpret_cast<float4(*)[W][32]>(part),
                       [&](int tr, int q, float4 v) {
         const int c = it.at[tr];
         const float f = inv[kUp ? c / kTopK : c];
@@ -872,6 +885,7 @@ void gemv_rows(const R8& w, const float* x, float* y, int ldy, int rows, Epi epi
     if (w.k == kHidden) launch_gemv_rows<kHidden>(w, x, y, ldy, rows, epi, s, ctl, half_rows);
     else if (w.k == kMInner) launch_gemv_rows<kMInner>(w, x, y, ldy, rows, epi, s, ctl, half_rows);
     else launch_gemv_rows<kSharedInter>(w, x, y, ldy, rows, epi, s, ctl, half_rows);
+    if (w.rest) gemv_rows(r8_rest(w), x, y, ldy, rows, Epi::add, s, ctl, half_rows);
 }
 
 void split_rows(const float* x, int ldx, int k, int rows, const SplitX& out, cudaStream_t s) {
@@ -881,8 +895,11 @@ void split_gemm(const R8& w, const SplitX& x, int rows, float* y, int ldy, Epi e
                 int half_rows) {
     const int S = rows <= 16 ? 2 : 4;
     const dim3 grid(w.n / 64, (rows + 8 * S - 1) / (8 * S));
-    if (S == 2) split_gemm_kernel<2><<<grid, 32 * kSplitWarps, 0, s>>>(w.nib, w.scl, w.gscale, w.k, x.x, x.inv, rows, y, ldy, epi, ctl, half_rows);
-    else split_gemm_kernel<4><<<grid, 32 * kSplitWarps, 0, s>>>(w.nib, w.scl, w.gscale, w.k, x.x, x.inv, rows, y, ldy, epi, ctl, half_rows);
+    const auto launch = [&](auto kernel) {
+        kernel<<<grid, 32 * kSplitWarps, 0, s>>>(w.nib, w.rest, w.scl, w.gscale, w.k, x.x, x.inv, rows, y, ldy, epi, ctl, half_rows);
+    };
+    if (w.rest) S == 2 ? launch(split_gemm_kernel<2, true>) : launch(split_gemm_kernel<4, true>);
+    else S == 2 ? launch(split_gemm_kernel<2, false>) : launch(split_gemm_kernel<4, false>);
 }
 
 void verify_conv(const MambaW& w, const float* zx, int rows, float* conv_state, float* xbc, const VerifyCtl* ctl,

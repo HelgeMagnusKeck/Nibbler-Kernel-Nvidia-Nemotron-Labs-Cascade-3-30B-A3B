@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <span>
 
+#include "nh/edits.h"
 #include "nh/machine.h"
 
 namespace fp4::nh {
@@ -72,38 +73,41 @@ struct Sources {
 // chances are learned per request, and the drafts reach as far as they pay.
 // Simulated on 1,024 tokens each of four replies (tok/s; copies up to 8 rows / up to 64 rows, both with a fixed rule for
 // their number / this): an edit 318 / 719 / 884, a rewrite 295 / 407 / 618, a rewrite of 1,400 tokens 312 / 581 / 664,
-// code without a source 146 / 146 / 152. Not worth it there: the token behind a replaced one as a source at once (no
+// code without a source 146 / 146 / 152. What the reply changes on its way is carried along (edits.h). Simulated on 21
+// replies (files rewritten, edited, renamed in; 26,453 tokens) that brings 577 -> 698 tok/s, to the nine renames among them
+// 843 -> 1,127; three edits lose 1 to 8 %. Not worth it there: the token behind a replaced one as a source at once (no
 // gain, -17 % at worst), one-token matches near the last copy (the longer rewrite +4 %, code without a source -3 %).
 class CopyDrafter {
 public:
     // How many drafts to check next, written to d (at most room); 0: a plain step pays more. h: the text so far.
     int draft(std::span<const int32_t> h, const Sources& more, int room, int32_t* d) {
         float right[kCopyRows];
-        const std::span<const int32_t> from = find(h, more, room, right);
+        const int n = find(h, more, room, right);
         rate_ = 1.0f;
         int k = 0;
         float best_rate = 1.0f, tokens = 1.0f;
-        for (int i = 1; i <= static_cast<int>(from.size()); ++i) {
+        for (int i = 1; i <= n; ++i) {
             tokens += right[i - 1];
             const float cost = kStepCost.c[i + 1];
             if (cost > 0.0f && tokens > best_rate * cost) best_rate = tokens / cost, k = i;
         }
-        std::copy_n(from.begin(), k, d);
+        std::copy_n(built_, k, d);
         rate_ = best_rate;
         return k;
     }
     // All it has, at most `room`, for a step that several requests share (share_rows): right[i] is the chance that draft
     // i and all before it are right.
     int propose(std::span<const int32_t> h, const Sources& more, int room, int32_t* d, float* right) {
-        const std::span<const int32_t> from = find(h, more, room, right);
-        std::copy(from.begin(), from.end(), d);
-        return static_cast<int>(from.size());
+        const int n = find(h, more, room, right);
+        std::copy_n(built_, n, d);
+        return n;
     }
     // After the verify step of `drafted` of them, `kept` right.
     void update(int drafted, int kept) {
-        for (int i = 0; i < kept; ++i) seen_[bucket(place_.score + i)].kept += 1.0f;
-        if (kept < drafted) seen_[bucket(place_.score + kept)].miss += 1.0f;
-        if (kept > 0) last_text_ = place_.text, last_at_ = place_.at + kept;
+        for (int i = 0; i < kept; ++i)
+            if (sure_[i] == 0.0f) seen_[bucket(place_.score + i)].kept += 1.0f;
+        if (kept < drafted && sure_[kept] == 0.0f) seen_[bucket(place_.score + kept)].miss += 1.0f;
+        if (kept > 0) last_text_ = place_.text, last_at_ = next_[kept - 1];
     }
     bool from_expected() const { return place_.text == kExpected; }
     // The tokens per plain step's time the last draft() expected (1: a plain step).
@@ -120,27 +124,44 @@ private:
     static constexpr float kPrior[kBuckets] = {0.35f, 0.5f, 0.65f, 0.8f, 0.9f, 0.95f, 0.97f, 0.98f};
     static constexpr float kWeight[kBuckets] = {3, 3, 3, 3, 6, 9, 15, 24};   // the prior's, in observations
     static constexpr float kDecay = 0.99f;
+    static constexpr float kInside = 0.98f;   // a replacement that began goes on
     static int bucket(int score) {
         return score < 4 ? 0 : score < 6 ? 1 : score < 9 ? 2 : score < 16 ? 3 : score < 32 ? 4 : score < 64 ? 5 : score < 128 ? 6 : 7;
     }
-    // The copy that starts at the best place, at most `room` tokens of it, and each one's chance to be kept.
-    std::span<const int32_t> find(std::span<const int32_t> h, const Sources& more, int room, float* right) {
+    static std::span<const int32_t> source(int text, std::span<const int32_t> h, const Sources& more) {
+        return text == kSoFar ? h : text == kExpected ? more.expected : more.unnumbered;
+    }
+    // Writes the copy that starts at the best place to built_, at most `room` tokens of it, with the replacements made so
+    // far, and each one's chance that it and all before it are kept to right. Returns their number.
+    int find(std::span<const int32_t> h, const Sources& more, int room, float* right) {
         Place best;
         search(h, h.first(h.empty() ? 0 : h.size() - 1), kSoFar, best);
         search(h, more.unnumbered, kUnnumbered, best);
         search(h, more.expected, kExpected, best);
         for (auto& s : seen_) s.kept *= kDecay, s.miss *= kDecay;   // every chance counts as time
+        room = std::min(room, kCopyRows - 1);
+        // A copy that went over a change knows its place better than the few tokens behind the change do.
+        int n = 0;
+        if (edits_.text() >= 0) edits_.follow(h, source(edits_.text(), h, more));
+        const int run = std::min(edits_.run(), kCap);
+        if (run > 0 && run >= best.score) {
+            n = edits_.drafts(h, source(edits_.text(), h, more), room, built_, next_, sure_);
+            if (n > 0) best = {edits_.text(), 0, run};
+        } else if (best.score > 0) {
+            edits_.place(best.text, best.at, best.score, static_cast<int>(h.size()));
+            n = edits_.drafts(h, source(best.text, h, more), room, built_, next_, sure_);
+        }
         place_ = best;
-        if (best.score == 0) return {};
-        std::span<const int32_t> src = best.text == kSoFar ? h : best.text == kExpected ? more.expected : more.unnumbered;
-        src = src.subspan(static_cast<size_t>(best.at));
-        src = src.first(static_cast<size_t>(std::max(0, std::min({room, kCopyRows - 1, static_cast<int>(src.size())}))));
-        if (best.text == kUnnumbered) src = src.first(static_cast<size_t>(std::ranges::find(src, -1) - src.begin()));
-        const int n = static_cast<int>(src.size());
+        if (best.score == 0) return 0;
+        if (n == 0) {   // the change is not over yet
+            const std::span<const int32_t> src = source(best.text, h, more);
+            for (int at = best.at; n < room && at < static_cast<int>(src.size()) && src[at] >= 0; ++n)
+                built_[n] = src[at++], next_[n] = at, sure_[n] = 0.0f;
+        }
         float p[kBuckets], alive = 1.0f;
         for (int b = 0; b < kBuckets; ++b) p[b] = (seen_[b].kept + kWeight[b] * kPrior[b]) / (seen_[b].kept + seen_[b].miss + kWeight[b]);
-        for (int i = 0; i < n; ++i) right[i] = alive *= p[bucket(best.score + i)];
-        return src;
+        for (int i = 0; i < n; ++i) right[i] = alive *= sure_[i] == 0.0f ? p[bucket(best.score + i)] : sure_[i] > 0.0f ? sure_[i] : kInside;
+        return n;
     }
     // One pass from the end; the latest place wins a tie, and one in a later search. (The numbered file itself has the
     // same tokens as `unnumbered`, but only to the end of the line.)
@@ -161,7 +182,11 @@ private:
     }
     struct Seen { float kept = 0, miss = 0; };
     Seen seen_[kBuckets];
+    Edits edits_;
     Place place_;
+    int32_t built_[kCopyRows] = {};
+    int next_[kCopyRows] = {};       // the source's token behind each draft
+    float sure_[kCopyRows] = {};     // Edits::drafts
     int last_text_ = -1, last_at_ = 0;   // the source token behind the last kept draft
     float rate_ = 1.0f;
 };

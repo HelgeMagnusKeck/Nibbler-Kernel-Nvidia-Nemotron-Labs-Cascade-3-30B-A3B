@@ -34,12 +34,13 @@ void check(bool ok, const std::string& what) {
 }
 
 // rows.cu's products scale their numbers, which loses the smallest unless they notice them (step.cuh kTiny): x += W in
-// against kernels.cu's gemv_r8, one row after another.
-void test_product() {
+// against kernels.cu's gemv_r8, one row after another; eight: a matrix in 8 bits against the products with its two halves.
+void test_product(bool eight) {
     const int n = nh::kHidden, k = nh::kQDim;
     std::mt19937 rng(11);
-    std::vector<uint8_t> w(nh::r8_bytes(n, k));
-    for (size_t i = 0; i < w.size(); ++i) w[i] = static_cast<uint8_t>(i < nh::r8_nib_bytes(n, k) ? rng() : rng() % 0x68);
+    std::vector<uint8_t> w(nh::r8x2_bytes(n, k));
+    for (size_t i = 0; i < w.size(); ++i)
+        w[i] = static_cast<uint8_t>(i < nh::r8_nib_bytes(n, k) || i >= nh::r8_bytes(n, k) ? rng() : rng() % 0x68);
     uint8_t* dw = nullptr;
     float *dx = nullptr, *dy = nullptr, *xs = nullptr;
     uint32_t* words = nullptr;
@@ -50,7 +51,9 @@ void test_product() {
         return check(false, "memory");
     cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
     cudaMemset(words, 0, nh::kRowSyncWords * 4);
-    const nh::R8 m{dw, dw + nh::r8_nib_bytes(n, k), 0.0123f, n, k};
+    const nh::R8 half{dw, dw + nh::r8_nib_bytes(n, k), 0.0123f, n, k};
+    nh::R8 m = half;
+    if (eight) m.rest = dw + nh::r8_bytes(n, k);
     int differ = 0;
     constexpr int kRuns = 56;
     for (uint32_t run = 0; run < kRuns; ++run) {
@@ -69,16 +72,18 @@ void test_product() {
         for (int form = 0; form < 2; ++form) {
             cudaMemcpy(dx, x.data(), in, cudaMemcpyHostToDevice);
             cudaMemcpy(dy, y0.data(), out, cudaMemcpyHostToDevice);
-            if (form == 0)
-                for (int t = 0; t < rows; ++t) nh::gemv_r8(m, dx + static_cast<size_t>(t) * k, k, dy + static_cast<size_t>(t) * n, n, 1, nh::Epi::add, s);
-            else
-                nh::rows_o_proj(m, rows, dx, xs, dy, nh::RowSync{words}, 0, s);
+            if (form == 1) nh::rows_o_proj(m, rows, dx, xs, dy, nh::RowSync{words}, 0, s);
+            for (int t = 0; form == 0 && t < rows; ++t) {
+                float *in_t = dx + static_cast<size_t>(t) * k, *out_t = dy + static_cast<size_t>(t) * n;
+                nh::gemv_r8(half, in_t, k, out_t, n, 1, nh::Epi::add, s);
+                if (eight) nh::gemv_r8(nh::r8_rest(m), in_t, k, out_t, n, 1, nh::Epi::add, s);
+            }
             cudaStreamSynchronize(s);
             cudaMemcpy(y[form].data(), dy, out, cudaMemcpyDeviceToHost);
         }
         differ += std::memcmp(y[0].data(), y[1].data(), out) != 0;
     }
-    check(differ == 0 && cudaGetLastError() == cudaSuccess, std::format("{} products of 2 to 8 rows, inputs from 2^-149 to 2^12: {} differ", kRuns, differ));
+    check(differ == 0 && cudaGetLastError() == cudaSuccess, std::format("{} products of 2 to 8 rows in {} bits, inputs from 2^-149 to 2^12: {} differ", kRuns, eight ? 8 : 4, differ));
     cudaStreamDestroy(s);
     for (void* p : {static_cast<void*>(dw), static_cast<void*>(dx), static_cast<void*>(xs), static_cast<void*>(dy), static_cast<void*>(words)}) cudaFree(p);
 }
@@ -180,12 +185,14 @@ void test_text(nh::Model& m, const char* name, const std::vector<int32_t>& promp
 }  // namespace
 
 int main(int argc, char** argv) {
-    test_product();
+    test_product(false);
+    test_product(true);
     std::string dir = __FILE__;
     dir = dir.substr(0, dir.find_last_of("/\\") + 1);
     const int tokens = argc > 1 ? std::atoi(argv[1]) : 420;
     nh::ModelOptions opt;
     opt.dir = model::dev_model_dir();
+    opt.out8 = model::dev_outputs_8bit();
     opt.max_ctx = 8192;
     opt.verbose = false;
     if (auto d = nibbler::gpu::start(); !d) return std::printf("FAIL  %s\n", d.error().message.c_str()), 1;

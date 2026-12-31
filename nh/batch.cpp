@@ -57,7 +57,7 @@ Result<std::unique_ptr<SlotBatch>> SlotBatch::create(const BatchCtx& ctx) {
     b->in_->keep = INT_MAX;
     // captured now, not in a request's tokens
     for (int r = 2; r <= kBatchRows; ++r)
-        if (batch_graph(r)) FP4_TRY(capture(ctx.stream, b->graph_[r], [&] { b->enqueue(r); }));
+        if (batch_graph(r, std::min(r, ctx.slots))) FP4_TRY(capture(ctx.stream, b->graph_[r], [&] { b->enqueue(r); }));
     FP4_TRY(capture(ctx.stream, b->commit_, [&] { b->enqueue_commit(); }));
     return b;
 }
@@ -138,8 +138,8 @@ void SlotBatch::enqueue_wide(int r) {
         case Kind::mamba: {
             const SlotMamba m = mamba(ls);
             product(L.in_proj, c_.xs_a, m.zk, kMInProj, Epi::store, s, &tab->ctl);
-            batch_conv(L.mw, m, tab, s);
-            batch_scan(L.mw, m, c_.ym, tab, s);
+            batch_conv(L.mw, m, c_.slots, tab, s);
+            batch_scan(L.mw, m, c_.slots, c_.ym, tab, s);
             verify_gated_norm(L.mw, m.zk, c_.ym, r, c_.ymn, &tab->ctl, s);
             split(c_.ymn, kMInner, c_.xs_a, s);
             product(L.out_proj, c_.xs_a, x, kHidden, Epi::add, s);
@@ -174,15 +174,17 @@ void SlotBatch::enqueue_wide(int r) {
     rmsnorm(x, c_.norm_f, xn, r, s);
     split(xn, kHidden, c_.xs_a, s);
     product(c_.lm_head, c_.xs_a, c_.logits, kVocab, Epi::store, s);
-    sample_rows(c_.logits, kVocab, r, c_.tab->sample, c_.ids, c_.tab->at, &tab->keep, sout, s, true);
+    for (int t = 0; t < r; t += kSampleRows)
+        sample_rows(c_.logits + static_cast<size_t>(t) * kVocab, kVocab, std::min(kSampleRows, r - t), c_.tab->sample + t, c_.ids,
+                    c_.tab->at + t, &tab->keep, sout + t, s, true);
 }
 
 void SlotBatch::enqueue_commit() {
     batch_begin(in_dev_, c_.tab, c_.ids, nullptr, c_.stream);
     for (int l = 0; l < kLayers; ++l) {
         if (layer_kind(l) != Kind::mamba) continue;
-        batch_conv(c_.layers[l].mw, mamba(layer_slot(l)), c_.tab, c_.stream);
-        batch_scan(c_.layers[l].mw, mamba(layer_slot(l)), c_.ym, c_.tab, c_.stream);
+        batch_conv(c_.layers[l].mw, mamba(layer_slot(l)), c_.slots, c_.tab, c_.stream);
+        batch_scan(c_.layers[l].mw, mamba(layer_slot(l)), c_.slots, c_.ym, c_.tab, c_.stream);
     }
 }
 
@@ -254,7 +256,7 @@ int SlotBatch::fill(std::span<BatchPart> parts) {
 
 Result<void> SlotBatch::step(std::span<BatchPart> parts) {
     const int rows = fill(parts);
-    if (!batch_graph(rows)) return fail("a batched step of {} rows", rows);
+    if (rows > kBatchRows || !graph_[rows]) return fail("a batched step of {} rows", rows);
     CK(cudaGraphLaunch(graph_[rows], c_.stream));
     CK(cudaStreamSynchronize(c_.stream));
     const bool chain = rows <= kMaxRows;

@@ -1,5 +1,6 @@
-// dflash_tests.cpp - nh_dflash_tests: the DFlash 2 drafter (nh/dflash) without the target. golden.bin holds 40
-// positions of a real reply (ids, hidden states) and the numpy forward's drafts (tests/reference/dflash2_golden.py); the test
+// dflash_tests.cpp - nh_dflash_tests [dspark]: a drafter (nh/dflash) without the target, DFlash 2 or DSpark. golden.bin
+// holds 40 positions of a real reply (ids, hidden states) and the numpy forward's drafts (tests/reference/dflash2_golden.py),
+// golden-dspark.bin DSpark's for the same rows and behind more of them than it sees (dspark_golden.py); the test
 // feeds them row by row, all at once, after going back, across the end of the ring, through the prompt path and for
 // several sequences in one pass. Needs the drafter's folder and the checkpoint (tests/devdirs.h), for its embedding
 // and head; about 10 s. CASCADE3_DFLASH_STAGES=1: also where the time of a pass goes, by stage.
@@ -14,12 +15,14 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <numeric>
 #include <string>
 #include <vector>
 
 #include "tests/devdirs.h"
 #include "model/model.h"
 #include "nh/dflash/dflash.h"
+#include "nh/dflash/screen_k.h"
 #include "nh/kernels.h"
 #include "nh/machine.h"
 #include "nh/quant.h"
@@ -129,10 +132,11 @@ struct Bench {
 
 }  // namespace
 
-int main() {
-    const std::string drafter = model::dev_drafter_dir();
+int main(int argc, char** argv) {
+    const bool dspark = argc > 1 && std::strcmp(argv[1], "dspark") == 0;
+    const std::string drafter = dspark ? model::dev_dspark_dir() : model::dev_drafter_dir();
     if (!std::filesystem::exists(std::filesystem::path(drafter) / "config.json")) {
-        std::printf("FAIL  no drafter in %s, set NIBBLER_DRAFTER_DIR\n", drafter.c_str());
+        std::printf("FAIL  no drafter in %s, set %s\n", drafter.c_str(), dspark ? "NIBBLER_DSPARK_DIR" : "NIBBLER_DRAFTER_DIR");
         return 1;
     }
     Bench b;
@@ -148,10 +152,27 @@ int main() {
     b.ids = read<int32_t>(f, n + 1);
     const auto scale = read<float>(f, n * df::kDTaps);
     const auto q = read<int8_t>(f, n * df::kDTaps * kHidden);
-    const auto want_tok = read<int32_t>(f, anchors * df::kDDrafts);
-    const auto want_p = read<float>(f, anchors * df::kDDrafts);
-    const auto want_h = read<uint16_t>(f, static_cast<size_t>(df::kDBlock) * kHidden);
+    auto want_tok = read<int32_t>(f, anchors * df::kDDrafts);
+    auto want_p = read<float>(f, anchors * df::kDDrafts);
+    auto want_h = read<uint16_t>(f, static_cast<size_t>(df::kDBlock) * kHidden);
     if (!f) { std::printf("FAIL  %s is cut short\n", path.c_str()); return 1; }
+    int far = 0;   // DSpark: a block behind that many rows, the stretch over and over
+    std::vector<int32_t> far_tok;
+    std::vector<uint16_t> far_h;
+    if (dspark) {
+        path.insert(path.size() - 4, "-dspark");
+        std::ifstream g(path, std::ios::binary);
+        const auto head = read<int32_t>(g, 2);
+        if (!g || head[0] != static_cast<int32_t>(anchors)) { std::printf("FAIL  cannot read %s\n", path.c_str()); return 1; }
+        far = head[1];
+        want_tok = read<int32_t>(g, want_tok.size());
+        want_p = read<float>(g, want_p.size());
+        want_h = read<uint16_t>(g, want_h.size());
+        far_tok = read<int32_t>(g, df::kDDrafts);
+        read<float>(g, df::kDDrafts);
+        far_h = read<uint16_t>(g, want_h.size());
+        if (!g) { std::printf("FAIL  %s is cut short\n", path.c_str()); return 1; }
+    }
     b.taps.resize(q.size());
     for (size_t i = 0; i < q.size(); ++i) b.taps[i] = q[i] * scale[i / kHidden];
 
@@ -176,7 +197,9 @@ int main() {
     CK(cudaMalloc(&b.dpos, 4));
     CK(cudaMalloc(&b.x, n * kHidden * 4));
 
-    must(DFlash::check(drafter));
+    const df::Form form = must(DFlash::check(drafter));
+    check(form == (dspark ? df::Form::dspark : df::Form::dflash2), "the folder's drafter is the one asked for");
+    const int window = df::sizes_of(form).window;
     auto d = must(DFlash::load(drafter, b.s, kSlots));
     b.d = d.get();
     must(d->bind({demb, lm, b.dids, b.dpos, kStride}));
@@ -202,12 +225,40 @@ int main() {
     const double tokens = static_cast<double>(same) / static_cast<double>(want_tok.size());
     const double firsts = static_cast<double>(first_same) / static_cast<double>(anchors);
     const Block& last = ref[n];
-    // The engine rounds the weights with a matrix scale of its own, so near-ties fall differently: against the BF16
-    // drafter numpy's own 4-bit form keeps 0.84 of the tokens and 0.98 of the first drafts.
-    check(off(last.h, want_h) < 0.10, std::format("final hidden states against numpy: {:.1f} % off (limit 10)", 100 * off(last.h, want_h)));
+    // DFlash 2: the engine rounds the weights with a matrix scale of its own, so near-ties fall differently: against the
+    // BF16 drafter numpy's own 4-bit form keeps 0.84 of the tokens and 0.98 of the first drafts. DSpark's reference rounds
+    // as the engine does.
+    const double limit = dspark ? 0.02 : 0.10;
+    check(off(last.h, want_h) < limit, std::format("final hidden states against numpy: {:.2f} % off (limit {:.0f})", 100 * off(last.h, want_h), 100 * limit));
     check(tokens > 0.75 && firsts > 0.85, std::format("drafts against numpy over {} positions: {:.2f} of the tokens equal (0.75), "
                                                       "{:.2f} of the first ones (0.85)", anchors, tokens, firsts));
     check(dp / agree < 0.05, std::format("confidences of equal drafts: {:.3f} apart in the mean (limit 0.05)", dp / agree));
+
+    if constexpr (df::kDScreen) {   // the candidates against those of the whole head, for the block just drafted
+        constexpr size_t kV = static_cast<size_t>(kVocab);
+        float* dy;
+        CK(cudaMalloc(&dy, 8 * kV * 4));
+        df::Prod all;
+        all.nib = lm.nib, all.scl = lm.scl, all.gscale = lm.gscale, all.n = kVocab, all.y = dy, all.ldy = kVocab;
+        df::prod8(all, nullptr, kHidden, d->hidden(), kHidden, df::kDBlock, b.s);
+        CK(cudaStreamSynchronize(b.s));
+        std::vector<float> y(8 * kV);
+        std::vector<int> got(8 * df::kDTop), at(kV);
+        CK(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(got.data(), d->candidates(), got.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaFree(dy));
+        int found = 0, best = 0;
+        for (size_t r = 1; r < 8; ++r) {
+            std::iota(at.begin(), at.end(), 0);
+            const float* l = y.data() + r * kV;
+            std::partial_sort(at.begin(), at.begin() + df::kDTop, at.end(), [&](int i, int j) { return l[i] > l[j]; });
+            const auto *g = got.data() + r * df::kDTop, *e = g + df::kDTop;
+            for (int i = 0; i < df::kDTop; ++i) found += std::find(g, e, at[static_cast<size_t>(i)]) != e;
+            best += g[0] == at[0];
+        }
+        check(found >= 95 && best == df::kDDrafts, std::format("without reading the whole head: {} of its {} best ids found (95), the best one in {} of 7 rows",
+                                                               found, 7 * df::kDTop, best));
+    }
 
     // all rows waiting, then one pass
     d->reset();
@@ -239,7 +290,7 @@ int main() {
         must(d->prompt_begin(p0, end, more));
         for (size_t k = 0; k < df::kDTaps; ++k) {
             for (int p = p0; p < end; ++p)
-                std::copy_n(b.taps.data() + (static_cast<size_t>(p) * df::kDTaps + k) * kHidden, kHidden, rows.data() + static_cast<size_t>(p - p0) * kHidden);
+                std::copy_n(b.taps.data() + (static_cast<size_t>(p % b.n) * df::kDTaps + k) * kHidden, kHidden, rows.data() + static_cast<size_t>(p - p0) * kHidden);
             CK(cudaMemcpyAsync(b.x, rows.data(), static_cast<size_t>(end - p0) * kHidden * 4, cudaMemcpyHostToDevice, b.s));
             d->prompt_tap(b.lids[k], b.x, p0, end - p0);
             CK(cudaStreamSynchronize(b.s));
@@ -258,6 +309,22 @@ int main() {
     for (int p = kPrompt; p < b.n; ++p) b.feed(0, p);
     const Block parts = b.draft(0, b.n);
     check(off(parts.h, prompt.h) < 0.001, std::format("the prompt in two calls: {:.3f} % off one (limit 0.1)", 100 * off(parts.h, prompt.h)));
+
+    if (far > 0) {   // more rows than a block sees, against numpy
+        std::vector<int32_t> ids(static_cast<size_t>(far) + 1);
+        for (size_t i = 0; i < ids.size(); ++i) ids[i] = b.ids[i % n];
+        CK(cudaMemcpy(b.dids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
+        d->reset();
+        for (int p = 0; p < far; p += kPrompt) read(p, std::min(far, p + kPrompt), std::max(0, far - p - kPrompt));
+        set_pos(b.dpos, far, b.s);
+        const Block r = b.draft(0, far);
+        int eq = 0;
+        while (eq < df::kDDrafts && r.o.token[eq] == far_tok[static_cast<size_t>(eq)]) ++eq;
+        check(off(r.h, far_h) < 0.02 && eq >= 6, std::format("behind {} rows, {} of them seen: {:.2f} % off numpy (limit 2), {} of 7 drafts equal (6)",
+                                                             far, window, 100 * off(r.h, far_h), eq));
+        b.ids_at(0);
+        set_pos(b.dpos, b.n, b.s);
+    }
 
     // other ids brought back below position 20: nothing of the rings may count, only the rows after it do
     d->forget(20);
@@ -314,39 +381,39 @@ int main() {
         b.ids_at(0);
     }
 
-    {   // what a long prompt pays for the drafter: its last kDWindow rows
+    {   // what a long prompt pays for the drafter: as many rows as a block sees
         float* x = nullptr;
-        CK(cudaMalloc(&x, static_cast<size_t>(df::kDWindow) * kHidden * 4));
-        CK(cudaMemset(x, 0, static_cast<size_t>(df::kDWindow) * kHidden * 4));
+        CK(cudaMalloc(&x, static_cast<size_t>(window) * kHidden * 4));
+        CK(cudaMemset(x, 0, static_cast<size_t>(window) * kHidden * 4));
         double ms[3];
         for (double& t : ms) {
             d->reset();
             const auto a = std::chrono::steady_clock::now();
-            must(d->prompt_begin(0, df::kDWindow, 0));
-            for (int l = 0; l < kLayers; ++l) d->prompt_tap(l, x, 0, df::kDWindow);
+            must(d->prompt_begin(0, window, 0));
+            for (int l = 0; l < kLayers; ++l) d->prompt_tap(l, x, 0, window);
             d->prompt_end();
             CK(cudaStreamSynchronize(b.s));
             t = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
         }
         std::sort(ms, ms + 3);
-        std::printf("a prompt's last %d rows: %.1f ms\n", df::kDWindow, ms[1]);
+        std::printf("a prompt's last %d rows: %.1f ms\n", window, ms[1]);
         CK(cudaFree(x));
         d->reset();
         for (int p = 0; p < b.n; ++p) b.feed(0, p);
     }
 
-    std::printf("memory: %.0f MB on the GPU, %.0f MB pinned\n", static_cast<double>(d->gpu_bytes(kSlots)) / 1e6, static_cast<double>(d->host_bytes()) / 1e6);
+    std::printf("memory: %.0f MB on the GPU, %.0f MB pinned\n", static_cast<double>(d->gpu_bytes(form, kSlots)) / 1e6, static_cast<double>(d->host_bytes(form)) / 1e6);
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 200; ++i) must(d->draft(b.n));
     std::printf("a pass: %.2f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 200);
     if (std::getenv("CASCADE3_DFLASH_STAGES") != nullptr) {
         std::printf("%s", must(d->profile(b.n, 200)).c_str());
-        set_pos(b.dpos, df::kDWindow + 100, b.s);
+        set_pos(b.dpos, window + 100, b.s);
         d->forget(0);   // the window full: the rings hold anything, which is no matter for the time
-        must(d->draft(df::kDWindow + 100));
-        std::printf("with a full window, %s", must(d->profile(df::kDWindow + 100, 200)).c_str());
+        must(d->draft(window + 100));
+        std::printf("with a full window, %s", must(d->profile(window + 100, 200)).c_str());
         for (int blocks = 2; blocks <= kSlots; blocks *= 2)
-            std::printf("for %d slots, windows full, %s", blocks, must(d->profile(df::kDWindow + 100, 200, blocks)).c_str());
+            std::printf("for %d slots, windows full, %s", blocks, must(d->profile(window + 100, 200, blocks)).c_str());
     }
     std::printf("%s (%d failed)\n", failed == 0 ? "PASS" : "FAIL", failed);
     return failed == 0 ? 0 : 1;

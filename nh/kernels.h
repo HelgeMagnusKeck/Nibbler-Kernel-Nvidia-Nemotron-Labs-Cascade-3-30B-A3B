@@ -14,6 +14,8 @@ namespace fp4::nh {
 enum class Epi : int { store = 0, add = 1, relu2 = 2 };
 
 // y[t][n] (=, +=, relu^2) W x[t] for rows t < rows (1..kMaxRows). x: [rows][ldx] fp32, y: [rows][ldy] fp32.
+// A matrix in 8 bits (nh.h r8_rest) takes a second launch, which adds the second nibbles' product: not with relu^2, here
+// and in gemv_rows and gemm_r8.
 void gemv_r8(const R8& w, const float* x, int ldx, float* y, int ldy, int rows, Epi epi, cudaStream_t s);
 // The same product for a list of matrices chosen on the GPU: matrix slot i = table[list[i]] for i < *count (device
 // values written by moe_select), y + i * ys. Grid sized for kTopK entries.

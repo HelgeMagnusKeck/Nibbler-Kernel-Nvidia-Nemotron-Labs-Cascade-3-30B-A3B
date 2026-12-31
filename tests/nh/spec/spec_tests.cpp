@@ -50,6 +50,7 @@ int main() {
     if (prompt.empty()) { std::printf("FAIL  cannot read %s\n", ids_path.c_str()); return 1; }
     nh::ModelOptions opt;
     opt.dir = model::dev_model_dir();
+    opt.out8 = model::dev_outputs_8bit();
     opt.max_ctx = 16384;   // the laptop's wide steps need the memory of a prompt chunk this long
     // A fixed hot set: where an expert runs changes its arithmetic (the GPU's FP8 / fp16 against the cores' int8), and
     // the adaptive set trades at other positions under speculation (per verify step, not per token) and carries its

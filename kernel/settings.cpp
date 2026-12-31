@@ -18,17 +18,20 @@ constexpr OptionKind kFlag = OptionKind::flag, kInt = OptionKind::integer, kReal
 // of the two machines only are in that machine's table only (nh/machine.h).
 constexpr Option kOptions[] = {
 #ifdef CASCADE3_N1X
-    Option{"context", "context", "tokens one conversation may have, prompt and reply together; at most 262144", kInt,
+    Option{"context", "context", "tokens one conversation may have, prompt and reply together; at most 1048576", kInt,
            "262144"}
         .titled("Context length"),
     Option{"slots", "slots",
-           "requests that run at the same time, 1 to 8, each with its own memory for a whole conversation", kInt,
+           "requests that run at the same time, 1 to 32, each with its own memory for a whole conversation", kInt,
            "1"}.titled("Requests at once"),
+    Option{"kv-on-demand", "kvOnDemand",
+           "take the conversations' GPU memory only as they grow: many requests with a long context fit, not all of them full", kFlag,
+           "off"}.titled("Conversation memory on demand"),
 #else
-    Option{"context", "context", "tokens one conversation may have, prompt and reply together; at most 262144. A shorter one "
+    Option{"context", "context", "tokens one conversation may have, prompt and reply together; at most 1048576. A shorter one "
            "leaves room for more experts on the GPU", kInt, "65536"}.titled("Context length"),
 #endif
-    Option{"drafter", "drafter", "the folder of a DFlash 2 drafter: faster replies, the same tokens (none)", OptionKind::path}
+    Option{"drafter", "drafter", "the folder of a DFlash 2 or DSpark drafter: faster replies, the same tokens (none)", OptionKind::path}
         .titled("Drafter"),
 
     Option{"kv8", "kv8", "keep the conversations in 8 bits: half the memory, long prompts are read faster", kFlag, "on"}
@@ -51,6 +54,9 @@ constexpr Option kOptions[] = {
     Option{"prompt-4bit", "prompt4bit",
            "read prompts with the expert layers' inputs in 4 bits: faster, slightly less exact", kFlag,
            "off", {}, true}.titled("Prompts in 4 bits"),
+    Option{"outputs-8bit", "outputs8bit",
+           "keep the outputs of the Mamba and attention layers in 8 bits instead of 4: replies closer to the original model, "
+           "up to 9 % slower, 160 MB more memory", kFlag, "off", {}, true}.titled("Layer outputs in 8 bits"),
 #else
     Option{"copy-wide", "copyWide", "tokens a step may check while a reply repeats earlier text; 0: up to 8 (256)", kInt}
         .titled("Longest draft from the text"),
@@ -116,7 +122,9 @@ Result<fp4::Settings> settings(const Start& start) {
 #ifdef CASCADE3_N1X
     NIBBLER_TRY(in_range("slots", 1, fp4::kMaxSlots));
     s.slots = number("slots");
+    s.kv_on_demand = o.flag("kv-on-demand");
     s.prompt_4bit = o.flag("prompt-4bit");
+    s.outputs_8bit = o.flag("outputs-8bit");
 #else
     NIBBLER_TRY(in_range("adapt-spares", 0, 64));
     s.adapt_spares = number("adapt-spares");

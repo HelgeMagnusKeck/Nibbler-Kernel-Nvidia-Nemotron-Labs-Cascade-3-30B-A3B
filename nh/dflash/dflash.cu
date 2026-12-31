@@ -28,6 +28,7 @@ struct P8 {
     int ldx = 0, rows = 0;
     const Ctl* ctl = nullptr;    // the tap cells of the commit instead of rows 0 ..
     uint16_t* x2 = nullptr;
+    float up = 0;                // the gate product: the second factor's matrix scale
 };
 
 template <To kTo>
@@ -59,18 +60,10 @@ __global__ void __launch_bounds__(256) prod8_kernel(const P8 p) {
             const uint4 v = ok ? __ldg(pn + 4 * b) : make_uint4(0u, 0u, 0u, 0u);
             const uint2 s = ok ? __ldg(ps + b) : make_uint2(0u, 0u);
             const uint2 xv = has ? __ldg(px + 4 * b) : make_uint2(0u, 0u);
-            const uint32_t words[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                // an E2M1 code with its sign at bit 15 and the rest at bits 11..9 is code * 2^-14 in fp16; the scale's
-                // byte at bit 7 is s * 2^-8, times 2^14: the product is the weight / gscale * 2^-8, exact
-                const uint32_t sel = 0x4040u + j * 0x0101u;
-                const uint32_t slo = hmul2(prmt(s.x, 0, sel) << 7, 0x74007400u), shi = hmul2(prmt(s.y, 0, sel) << 7, 0x74007400u);
-                const uint32_t t0 = prmt(words[j], 0, 0x4140), t1 = prmt(words[j], 0, 0x4342);
-                const uint32_t l0 = hmul2(((t0 << 12) & 0x80008000u) | ((t0 << 9) & 0x0E000E00u), slo);
-                const uint32_t l1 = hmul2(((t1 << 12) & 0x80008000u) | ((t1 << 9) & 0x0E000E00u), slo);
-                const uint32_t h0 = hmul2(((t0 << 8) & 0x80008000u) | ((t0 << 5) & 0x0E000E00u), shi);
-                const uint32_t h1 = hmul2(((t1 << 8) & 0x80008000u) | ((t1 << 5) & 0x0E000E00u), shi);
+                uint32_t l0, h0, l1, h1;
+                r8_words(word(v, j), s, j, l0, h0, l1, h1);
                 mma(acc[j], l0, h0, l1, h1, xv.x, xv.y);
             }
         }
@@ -80,25 +73,25 @@ __global__ void __launch_bounds__(256) prod8_kernel(const P8 p) {
 #pragma unroll
         for (int q = 0; q < 4; ++q) part[w][lane][4 * j + q] = acc[j][q];
     __syncthreads();
-    const float gs = m.gscale * 256.0f;
     // entry [lane (g, c)][4 j + 2 h + e]: output 8 g + j + 4 h, row 2 c + e
-    auto sum = [&](int gg, int r, int j, int h) {
+    auto sum = [&](int gg, int r, int j, int h, float gscale) {
         const int l = 4 * gg + (r >> 1), e = 4 * j + 2 * h + (r & 1);
         float v = 0.0f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) v += part[i][l][e];
-        return v * gs;
+        return v * (gscale * 256.0f);
     };
     if constexpr (kTo == To::f32) {
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int v = 256 * i + tid, o = v & 63, r = v >> 6;
             if (r < p.rows && group0 + (o >> 3) < ng)
-                m.y[static_cast<size_t>(split * p.rows + r) * m.ldy + group0 * 8 + o] = sum(o >> 3, r, o & 3, (o >> 2) & 1);
+                m.y[static_cast<size_t>(split * p.rows + r) * m.ldy + group0 * 8 + o] = sum(o >> 3, r, o & 3, (o >> 2) & 1, m.gscale);
         }
     } else {
         const int o = lane, r = w;   // 32 pairs a row: groups 2i (gate) and 2i + 1 (up)
-        const float gv = sum(2 * (o >> 3), r, o & 3, (o >> 2) & 1), uv = sum(2 * (o >> 3) + 1, r, o & 3, (o >> 2) & 1);
+        const float gv = sum(2 * (o >> 3), r, o & 3, (o >> 2) & 1, m.gscale);
+        const float uv = sum(2 * (o >> 3) + 1, r, o & 3, (o >> 2) & 1, p.up);
         if (r < p.rows) p.x2[static_cast<size_t>(r) * m.ldy + group0 * 4 + o] = half_bits(gv / (1.0f + expf(-gv)) * uv);
     }
 }
@@ -217,6 +210,28 @@ __global__ void __launch_bounds__(kRowThreads) conv_out_kernel(const float* __re
     }
 }
 
+// grid: rows; o's second split that many rows behind the first
+__global__ void __launch_bounds__(kRowThreads) add_out_kernel(const float* __restrict__ o, const float* __restrict__ w,
+                                                              float* __restrict__ resid, uint16_t* __restrict__ x) {
+    __shared__ float red[32];
+    static_assert(kDSplitsOut == 2);
+    const size_t r = static_cast<size_t>(blockIdx.x) * kHidden, half = static_cast<size_t>(gridDim.x) * kHidden;
+    float v[kHidden / kRowThreads], ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kHidden / kRowThreads; ++i) {
+        const size_t at = r + threadIdx.x + i * kRowThreads;
+        v[i] = resid[at] + (o[at] + o[half + at]);
+        resid[at] = v[i];
+        ss += v[i] * v[i];
+    }
+    const float inv = rsqrtf(row_sum(ss, red) / kHidden + kDEps);
+#pragma unroll
+    for (int i = 0; i < kHidden / kRowThreads; ++i) {
+        const int c = threadIdx.x + i * kRowThreads;
+        x[r + c] = half_bits(v[i] * inv * w[c]);
+    }
+}
+
 // grid (rows, 32 query heads + 2)
 __global__ void __launch_bounds__(32) heads_block_kernel(const Heads h) {
     __shared__ float nrm[kHeadDim];
@@ -250,55 +265,19 @@ __global__ void __launch_bounds__(32) heads_context_kernel(const Heads h) {
 }
 
 // ------------------------------------------------------------------------------------------------ attention
+template <Form kForm>
 __global__ void __launch_bounds__(kDBlock * 32) attend_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ ring,
                                                               const Ctl* __restrict__ ctl, float* __restrict__ part) {
-    attend_body(q, ring, ctl, part, blockIdx.x, blockIdx.y);
+    attend_body<kForm>(q, ring, ctl, part, blockIdx.x, blockIdx.y);
 }
 // grid (32 heads, 8 rows), a thread per dim
-__global__ void __launch_bounds__(kHeadDim) attend_merge_kernel(const float* __restrict__ part, const Ctl* __restrict__ ctl,
-                                                                uint16_t* __restrict__ out) {
-    merge_body(part, ctl, out, blockIdx.x, blockIdx.y);
+template <Form kForm>
+__global__ void __launch_bounds__(kHeadDim) attend_merge_kernel(const float* __restrict__ part, const float* __restrict__ sink,
+                                                                const Ctl* __restrict__ ctl, uint16_t* __restrict__ out) {
+    merge_body<kForm>(part, sink, ctl, out, blockIdx.x, blockIdx.y);
 }
 
 // ------------------------------------------------------------------------------------------------ candidates
-__device__ __forceinline__ bool before(float v, int i, float w, int j) { return v > w || (v == w && i < j); }
-
-// The kDTop best (ties to the lower id) of the values the block's threads hold, kPer each, id = i0 + tid + i * threads.
-template <int kThreads, int kPer>
-__device__ void block_top(float (&v)[kPer], const int (&id)[kPer], float* sv, int* si, float* ov, int* oi) {
-    const int tid = threadIdx.x, warp = tid >> 5;
-    float bv = -INFINITY;
-    int bi = 0x7fffffff, at = 0;
-    auto scan = [&] {
-        bv = -INFINITY, bi = 0x7fffffff;
-#pragma unroll
-        for (int i = 0; i < kPer; ++i)
-            if (before(v[i], id[i], bv, bi)) bv = v[i], bi = id[i], at = i;
-    };
-    scan();
-    for (int k = 0; k < kDTop; ++k) {
-        float wv = bv;
-        int wi = bi;
-        for (int o = 16; o > 0; o >>= 1) {
-            const float x = __shfl_xor_sync(0xffffffffu, wv, o);
-            const int j = __shfl_xor_sync(0xffffffffu, wi, o);
-            if (before(x, j, wv, wi)) wv = x, wi = j;
-        }
-        if ((tid & 31) == 0) sv[warp] = wv, si[warp] = wi;
-        __syncthreads();
-        wv = sv[0], wi = si[0];
-#pragma unroll
-        for (int w = 1; w < kThreads / 32; ++w)
-            if (before(sv[w], si[w], wv, wi)) wv = sv[w], wi = si[w];
-        if (tid == 0) ov[k] = wv, oi[k] = wi;
-        if (wi == bi) {
-            v[at] = -INFINITY;
-            scan();
-        }
-        __syncthreads();
-    }
-}
-
 __global__ void __launch_bounds__(256) top_chunk_kernel(const float* __restrict__ logits, float* __restrict__ cv, int* __restrict__ ci) {
     __shared__ float sv[8];
     __shared__ int si[8];
@@ -328,12 +307,12 @@ __global__ void __launch_bounds__(256) top_merge_kernel(const float* __restrict_
     block_top<256, kPer>(v, id, sv, si, val + r * kDTop, idx + r * kDTop);
 }
 
-// 128 threads: 8 per candidate, 32 of the 256 ranks each
+template <Form kForm>
 __global__ void __launch_bounds__(128) walk_kernel(const float* __restrict__ val, const int* __restrict__ id,
                                                    const float* __restrict__ g, const uint16_t* __restrict__ A,
                                                    const uint16_t* __restrict__ B, const int* __restrict__ ids,
                                                    const int* __restrict__ pos, Out* __restrict__ out) {
-    walk_body(val, id, g, A, B, [&] { return ids[*pos]; }, out);
+    walk_body<kForm>(val, id, g, A, B, [&] { return ids[*pos]; }, out);
 }
 
 __global__ void stamp_kernel(uint64_t* at) {
@@ -374,12 +353,12 @@ void prod8_taps(const Prod& a, const uint16_t* cells, const Ctl* ctl, cudaStream
     p.x = cells, p.ldx = kDTaps * kHidden, p.rows = kDCommit, p.ctl = ctl;
     prod8_kernel<To::f32><<<dim3(p.na, kDTaps), 256, 0, s>>>(p);
 }
-void prod8_gate(const Prod& a, int k, const uint16_t* x, int ldx, uint16_t* x2, int ldy, cudaStream_t s) {
+void prod8_gate(const Prod& a, float up_scale, int k, const uint16_t* x, int ldx, uint16_t* x2, int ldy, cudaStream_t s) {
     P8 p;
     p.a = a;
     p.a.ldy = ldy;
     p.na = blocks8(a);
-    p.k = k, p.x = x, p.ldx = ldx, p.rows = kDBlock, p.x2 = x2;
+    p.k = k, p.x = x, p.ldx = ldx, p.rows = kDBlock, p.x2 = x2, p.up = up_scale;
     prod8_kernel<To::gate><<<p.na, 256, 0, s>>>(p);
 }
 
@@ -392,25 +371,33 @@ void conv_in(const uint16_t* x, const float* dyn, const float* base, uint16_t* y
 void conv_out(const float* o, const float* dyn, const float* base, const float* w, float* resid, uint16_t* x, cudaStream_t s) {
     conv_out_kernel<<<kDBlock, kRowThreads, 0, s>>>(o, dyn, base, w, resid, x);
 }
+void add_out(const float* o, const float* w, float* resid, uint16_t* x, int rows, cudaStream_t s) {
+    add_out_kernel<<<rows, kRowThreads, 0, s>>>(o, w, resid, x);
+}
 void heads_block(const Heads& h, cudaStream_t s) { heads_block_kernel<<<dim3(kDBlock, kQHeads + kKVHeads), 32, 0, s>>>(h); }
 void heads_context(const Heads& h, int rows, cudaStream_t s) {
     heads_context_kernel<<<dim3(rows, h.layers * kKVHeads), 32, 0, s>>>(h);
 }
-void attend(const uint16_t* q, const uint16_t* ring, const Ctl* ctl, float* part, cudaStream_t s) {
-    attend_kernel<<<dim3(kDSplits, kKVHeads), kDBlock * 32, 0, s>>>(q, ring, ctl, part);
+void attend(Form f, const uint16_t* q, const uint16_t* ring, const Ctl* ctl, float* part, cudaStream_t s) {
+    const dim3 grid(sizes_of(f).splits(), kKVHeads);
+    if (f == Form::dflash2) attend_kernel<Form::dflash2><<<grid, kDBlock * 32, 0, s>>>(q, ring, ctl, part);
+    else attend_kernel<Form::dspark><<<grid, kDBlock * 32, 0, s>>>(q, ring, ctl, part);
 }
-void attend_merge(const float* part, const Ctl* ctl, uint16_t* out, cudaStream_t s) {
-    attend_merge_kernel<<<dim3(kQHeads, kDBlock), kHeadDim, 0, s>>>(part, ctl, out);
+void attend_merge(Form f, const float* part, const float* sink, const Ctl* ctl, uint16_t* out, cudaStream_t s) {
+    const dim3 grid(kQHeads, kDBlock);
+    if (f == Form::dflash2) attend_merge_kernel<Form::dflash2><<<grid, kHeadDim, 0, s>>>(part, sink, ctl, out);
+    else attend_merge_kernel<Form::dspark><<<grid, kHeadDim, 0, s>>>(part, sink, ctl, out);
 }
-void top_chunks(const float* logits, float* cv, int* ci, cudaStream_t s, int rows) {
-    top_chunk_kernel<<<dim3(kDChunks, rows), 256, 0, s>>>(logits, cv, ci);
+void top_chunks(const float* logits, float* cv, int* ci, cudaStream_t s) {
+    top_chunk_kernel<<<dim3(kDChunks, kDDrafts), 256, 0, s>>>(logits, cv, ci);
 }
-void top_merge(const float* cv, const int* ci, float* val, int* id, cudaStream_t s, int rows) {
-    top_merge_kernel<<<rows, 256, 0, s>>>(cv, ci, val, id);
+void top_merge(const float* cv, const int* ci, float* val, int* id, cudaStream_t s) {
+    top_merge_kernel<<<kDDrafts, 256, 0, s>>>(cv, ci, val, id);
 }
-void walk(const float* val, const int* id, const float* g, const uint16_t* A, const uint16_t* B, const int* ids,
+void walk(Form f, const float* val, const int* id, const float* g, const uint16_t* A, const uint16_t* B, const int* ids,
           const int* pos, Out* out, cudaStream_t s) {
-    walk_kernel<<<1, 128, 0, s>>>(val, id, g, A, B, ids, pos, out);
+    if (f == Form::dflash2) walk_kernel<Form::dflash2><<<1, 128, 0, s>>>(val, id, g, A, B, ids, pos, out);
+    else walk_kernel<Form::dspark><<<1, 128, 0, s>>>(val, id, g, A, B, ids, pos, out);
 }
 
 }  // namespace fp4::nh::df

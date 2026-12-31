@@ -767,11 +767,11 @@ void batch_embed(const uint16_t* table, const BatchTab* tab, float* x, int rows,
 void batch_tap(const float* x, const BatchTab* tab, int rows, int k, uint16_t* cells, cudaStream_t s) {
     launch_pdl(batch_tap_kernel, dim3(rows), 448, 0, s, x, tab, k, cells);
 }
-void batch_conv(const MambaW& w, const SlotMamba& m, const BatchTab* tab, cudaStream_t s) {
-    batch_conv_kernel<<<dim3(kMConv / 4 / kConvThreads, kMaxSlots), kConvThreads, 0, s>>>(w.conv_w, w.conv_b, m, tab);
+void batch_conv(const MambaW& w, const SlotMamba& m, int slots, const BatchTab* tab, cudaStream_t s) {
+    batch_conv_kernel<<<dim3(kMConv / 4 / kConvThreads, slots), kConvThreads, 0, s>>>(w.conv_w, w.conv_b, m, tab);
 }
-void batch_scan(const MambaW& w, const SlotMamba& m, float* y, const BatchTab* tab, cudaStream_t s) {
-    batch_scan_kernel<<<dim3(kMHeads, kMaxSlots), 256, 0, s>>>(w.a, w.d, w.dt_bias, m, y, tab);
+void batch_scan(const MambaW& w, const SlotMamba& m, int slots, float* y, const BatchTab* tab, cudaStream_t s) {
+    batch_scan_kernel<<<dim3(kMHeads, slots), 256, 0, s>>>(w.a, w.d, w.dt_bias, m, y, tab);
 }
 void batch_attn(const float* qkv, const KvLayer& kv, const BatchTab* tab, int rows, int max_ctx, float* part,
                 float* v_part, float* out, cudaStream_t s) {

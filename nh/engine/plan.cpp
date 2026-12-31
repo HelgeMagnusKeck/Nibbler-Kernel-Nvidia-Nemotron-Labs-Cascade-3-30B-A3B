@@ -47,11 +47,13 @@ Setup resolve(const Settings& st) {
     if (std::error_code ec; !std::filesystem::exists(o.routing_stats, ec)) o.routing_stats.clear();
     if (st.prompt_chunk > 0) o.prefill_rows = st.prompt_chunk;
     o.prompt_moe4 = st.prompt_4bit;
+    o.out8 = st.outputs_8bit || env("CASCADE3_OUTPUTS_8BIT");
     o.prompt_attn4 = !env("CASCADE3_NO_PROMPT_ATTN4");   // attention in 8 bits instead of 16
     o.route_trace = env("CASCADE3_ROUTE_TRACE");
     // The variables turn single forms off for comparisons; the options are the server's.
     o.adapt_spares = env("CASCADE3_NO_ADAPT") ? 0 : std::max(0, st.adapt_spares);
     o.lend = st.lend && !env("CASCADE3_NO_LEND");
+    o.kv_on_demand = kRowSteps && st.kv_on_demand;
     o.kv8 = st.kv8 != 0 && !env("CASCADE3_NO_KV8");
     o.prompt_f8 = !env("CASCADE3_NO_PROMPT_F8");              // else the products in their exact form
     o.prompt_i8 = kPromptI8 && !env("CASCADE3_PROMPT_F8");   // the laptop's: whole numbers, not 8-bit floats
@@ -132,10 +134,12 @@ std::string options_json(const Setup& s) {
     w.begin_object();
     w.key("context").integer(s.model.max_ctx).key("kv8").boolean(s.model.kv8);
     w.key("slots").integer(s.model.slots);
+    if (!kHasCorePool) w.key("kv-on-demand").boolean(s.model.kv_on_demand);
     w.key("snapshots").integer(s.snapshots).key("snap-stride").integer(s.snap_stride);
     w.key("host-cache-gib").number(s.host_cache_gib).key("prompt-chunk").integer(s.model.prefill_rows).key("prompt-4bit").boolean(s.model.prompt_moe4);
     w.key("copy").boolean(s.copy).key("copy-wide").integer(s.copy_rows).key("drafter").boolean(!s.model.draft_model.empty());
     w.key("warm-hold").number(s.warm_hold_s);
+    if (!kHasCorePool) w.key("outputs-8bit").boolean(s.model.out8);
     if (kHasCorePool) w.key("adapt-spares").integer(s.model.adapt_spares).key("lend").boolean(s.model.lend);
     w.end_object();
     out.resize(w.size());

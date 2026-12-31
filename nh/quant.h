@@ -14,6 +14,7 @@ uint8_t f32_to_e4m3(float v);          // round to nearest even, saturates at 44
 float e2m1_to_f32(uint8_t code);       // code 0..15
 uint8_t f32_to_e2m1(float v);          // nearest of +-{0, 0.5, 1, 1.5, 2, 3, 4, 6}, ties to the even code
 float bf16_to_f32(uint16_t b);
+uint16_t f32_to_bf16(float v);         // round to nearest even
 
 // ModelOpt NVFP4 (nib[n][k/2], low nibble = even input; scl[n][k/16]) -> R8 (out_nib, out_scl as nh.h lays them).
 void repack_nvfp4_r8(const uint8_t* nib, const uint8_t* scl, int n, int k, uint8_t* out_nib, uint8_t* out_scl);
@@ -22,6 +23,10 @@ void repack_nvfp4_r8(const uint8_t* nib, const uint8_t* scl, int n, int k, uint8
 // scale must then be computed first with bf16_absmax over the whole matrix and passed in.
 float bf16_absmax(const uint16_t* w, int64_t count);
 void quant_bf16_r8(const uint16_t* w, int n, int k, float gscale, int r0, int r1, uint8_t* out_nib, uint8_t* out_scl);
+// The same in 8 bits (nh.h r8_rest): the first nibbles, the scales and the second nibbles. For every 16 weights the scale
+// is tried that lets the largest one just fit, and its two neighbours on both sides; the one with the least error stays.
+void quant_bf16_r8x2(const uint16_t* w, int k, float gscale, int r0, int r1, uint8_t* out_nib, uint8_t* out_scl,
+                     uint8_t* out_rest);
 inline float nvfp4_gscale(float absmax) { return absmax > 0 ? absmax / (6.0f * 448.0f) : 1.0f; }
 
 // One value of an R8 matrix (tests and the reference checks).

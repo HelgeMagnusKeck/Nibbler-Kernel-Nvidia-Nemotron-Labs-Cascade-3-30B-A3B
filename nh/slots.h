@@ -20,7 +20,7 @@
 
 namespace fp4::nh {
 
-inline constexpr int kMaxSlots = 8;        // requests written at the same time
+inline constexpr int kMaxSlots = 32;       // requests written at the same time
 
 // One token row.
 struct BatchRow {
@@ -87,8 +87,8 @@ struct BatchTab {
 void batch_begin(const BatchTab* in, BatchTab* tab, int* ids, uint32_t* tick, cudaStream_t s);
 void batch_embed(const uint16_t* table, const BatchTab* tab, float* x, int rows, cudaStream_t s);
 // Mamba for more than kMaxRows rows (up to that rows.h has them), and the waiting rows into the states.
-void batch_conv(const MambaW& w, const SlotMamba& m, const BatchTab* tab, cudaStream_t s);
-void batch_scan(const MambaW& w, const SlotMamba& m, float* y, const BatchTab* tab, cudaStream_t s);
+void batch_conv(const MambaW& w, const SlotMamba& m, int slots, const BatchTab* tab, cudaStream_t s);
+void batch_scan(const MambaW& w, const SlotMamba& m, int slots, float* y, const BatchTab* tab, cudaStream_t s);
 // What the draft model reads (dflash/dflash_k.h tap_rows): row t of x into its slot's cell for its position, tap k of it.
 // cells: slot 0's, the next slot's df::kDTapHalves behind them.
 void batch_tap(const float* x, const BatchTab* tab, int rows, int k, uint16_t* cells, cudaStream_t s);

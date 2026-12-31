@@ -1,12 +1,14 @@
 // slots_tests.cpp - requests written together must not change each other: sequences in slots of their own, stepped by
 // Model::batch, against the same sequences written alone by step() (greedy and sampled with a seed, of different
 // lengths, one joining late, one ending early, one dropped, one whose tokens a rule replaces), without drafts, with
-// drafts up to 8 rows (bit for bit: the logits too) and with up to 64 rows (tensor cores: the same greedy tokens, the
+// drafts up to 8 rows (bit for bit: the logits too) and with up to 128 rows (tensor cores: the same greedy tokens, the
 // logits as close as a wide verify step's), and in steps of both kinds in turns. With the draft model's folder (tests/devdirs.h) also that it drafts for
 // a slot what it drafts for the same sequence written alone. Needs the checkpoint; about 30 s. The 4070 laptop's build
 // has one slot and nothing to test.
+// --many: 32 sequences in 32 slots instead, about 60 s. --demand: the usual ones with K and V on demand
+// (nh/kv_memory.h) and a context of 1,048,576 tokens.
 // --bench [context] [most rows] [ids file ...]: what steps cost by rows and slots, and what moving between the two paths
-// costs. The slots read rewrite.ids from places near each other, or the files in turn from places far apart, which is
+// costs (up to 32 slots with CASCADE3_TEST_SLOTS=32). The slots read rewrite.ids from places near each other, or the files in turn from places far apart, which is
 // closer to requests that have nothing to do with each other. CASCADE3_NO_DRAFTER=1: without the draft model.
 #include <algorithm>
 #include <chrono>
@@ -59,7 +61,7 @@ std::vector<int32_t> read_ids(const char* path) {
 
 // One sequence of the test: what it reads, how its tokens are chosen, what it wrote alone.
 struct Seq {
-    const char* name = "";
+    std::string name;
     std::vector<int32_t> prompt;
     int tokens = 0;              // how many to write
     nh::SampleParams sample{};
@@ -67,6 +69,7 @@ struct Seq {
     int join = 0;                // rounds of the others before it starts
     std::vector<int32_t> alone;
     std::vector<float> logits;   // alone: those its last token was chosen from
+    std::vector<float> lead;     // alone, greedy: how far each token's logit was ahead of the next one's allowed
     std::vector<int32_t> out;    // together
 };
 
@@ -84,6 +87,23 @@ int by_rule(const std::vector<float>& l) {
     for (int i = 0; i < static_cast<int>(l.size()); ++i)
         if (i % 5 != 0 && (best < 0 || l[i] > l[best])) best = i;
     return best;
+}
+// A step of more than 8 rows moves the distance of the two best logits by about 0.01 (RMS, in a text of this test); a
+// greedy token that was ahead by less than this may be another one there.
+constexpr float kNearTie = 0.02f;
+// Now and then the router chooses another expert at a near tie of its own and moves a row's logits by up to 0.2 of
+// themselves, also in a wide verify step of one sequence. Among a thousand tokens some are hit (many_slots).
+constexpr float kNearTieMany = 0.1f;
+float lead(nh::Model& m, const Seq& q) {
+    std::vector<float> l;
+    must(m.logits(l), "logits");
+    float best = -1e30f, next = -1e30f;
+    for (size_t i = 0; i < l.size(); ++i) {
+        if (q.rule && i % 5 == 0) continue;
+        if (l[i] > best) next = best, best = l[i];
+        else next = std::max(next, l[i]);
+    }
+    return best - next;
 }
 // The token of the last single step, or what the rule puts in its place.
 int ruled(nh::Model& m, const Seq& q, int t) {
@@ -110,7 +130,7 @@ int first_difference(const std::vector<int32_t>& a, const std::vector<int32_t>& 
 
 // All sequences together, sequence i in slot (3 i + 1) % slots, at most max_rows rows a step and `most` drafts for one.
 // Drafts are what the sequence wrote alone, one of them wrong now and then.
-void together(nh::Model& m, std::vector<Seq>& seqs, int max_rows, int most, int drop, const std::string& what, bool exact) {
+void together(nh::Model& m, std::vector<Seq>& seqs, int max_rows, int most, int drop, const std::string& what, bool exact, float near = kNearTie) {
     const int n = static_cast<int>(seqs.size()), slots = m.slots();
     std::vector<int> slot(n), state(n, 0);   // 0 waiting, 1 writing, 2 done
     for (int i = 0; i < n; ++i) slot[i] = (i * 3 + 1) % slots, seqs[i].out.clear();
@@ -145,9 +165,10 @@ void together(nh::Model& m, std::vector<Seq>& seqs, int max_rows, int most, int 
             if (q.rule || want[a] >= most || static_cast<int>(q.out.size()) + want[a] + 1 >= q.tokens) continue;
             ++want[a], ++rows;
         }
-        while (!nh::batch_graph(rows))
+        const int requests = static_cast<int>(live.size());
+        while (!nh::batch_graph(rows, requests))
             for (int& w : want)
-                if (w > 0 && !nh::batch_graph(rows)) --w, --rows;
+                if (w > 0 && !nh::batch_graph(rows, requests)) --w, --rows;
         std::vector<nh::BatchPart> parts(live.size());
         for (size_t a = 0; a < live.size(); ++a) {
             const Seq& q = seqs[live[a]];
@@ -182,11 +203,13 @@ void together(nh::Model& m, std::vector<Seq>& seqs, int max_rows, int most, int 
         const int fd = first_difference(q.alone, q.out);
         // Tensor-core products move the logits by about 1e-3: enough to move a draw now and then. A verify step of 16
         // rows of one sequence alone does the same to these three, at the same tokens.
-        if (fd < 0 || (!exact && q.sample.temperature > 0)) ++equal;
+        const bool greedy = q.sample.temperature <= 0;
+        if (fd < 0 || (!exact && (!greedy || q.lead[static_cast<size_t>(fd)] < near))) ++equal;
         if (fd >= 0) where += std::format("; '{}' differs from token {} of {}", q.name, fd, q.out.size());
+        if (fd >= 0 && greedy) where += std::format(", which was ahead by {:.4f}", q.lead[static_cast<size_t>(fd)]);
     }
     check(equal == n, std::format("{}: {} of {} sequences as written alone{} ({} rounds, {} of more than 8 rows, {} with one "
-                                  "left, {} drafts kept){}", what, equal, n, exact ? "" : " or sampled", rounds, wide, single, kept, where));
+                                  "left, {} drafts kept){}", what, equal, n, exact ? "" : ", sampled or at a near tie", rounds, wide, single, kept, where));
     if (exact) check(compared > 0 && same_logits == compared, std::format("{}: the last logits bit for bit, {} of {}", what, same_logits, compared));
 }
 
@@ -212,9 +235,9 @@ void switching(nh::Model& m, const std::vector<Seq>& seqs) {
                 const int a = one ? 0 : j % live, i = (first + a) % n;
                 if (out[i].size() + static_cast<size_t>(want[a]) + 1 < seqs[i].alone.size()) ++want[a], ++rows;
             }
-            while (!nh::batch_graph(rows))
+            while (!nh::batch_graph(rows, live))
                 for (int& w : want)
-                    if (w > 0 && !nh::batch_graph(rows)) --w, --rows;
+                    if (w > 0 && !nh::batch_graph(rows, live)) --w, --rows;
             std::vector<nh::BatchPart> parts(static_cast<size_t>(live));
             for (int a = 0; a < live; ++a) {
                 const int i = (first + a) % n;
@@ -343,6 +366,91 @@ void drafter(nh::Model& m, const std::vector<int32_t>& text) {
     check(same_drafts(drafts_of(m), at_start[0]), "draft model: a slot that took over another one's beginning drafts as that one did");
 }
 
+double rms(const std::vector<float>& a, const std::vector<float>& b) {
+    double e = 0, n = 0;
+    for (size_t i = 0; i < a.size(); ++i) e += (a[i] - b[i]) * static_cast<double>(a[i] - b[i]), n += a[i] * static_cast<double>(a[i]);
+    return std::sqrt(e / n);
+}
+
+// As many sequences as there are slots, so that every step takes more than 8 rows: greedy ones may part at a near tie,
+// and no row's logits may be further from the plain step's than those of a wide verify step of one sequence are. Then a
+// pass of the draft model for all of them, which it does in groups of 8.
+void many_slots(nh::Model& m, const std::vector<int32_t>& text) {
+    const int n = m.slots();
+    constexpr size_t kSeen = 21;   // tokens whose logits are kept
+    std::vector<Seq> seqs(static_cast<size_t>(n));
+    std::vector<nh::df::Out> alone(seqs.size()), out(seqs.size());
+    std::vector<std::vector<std::vector<float>>> plain(seqs.size());
+    std::vector<float> l;
+    for (int i = 0; i < n; ++i) {
+        Seq& q = seqs[static_cast<size_t>(i)];
+        q.name = std::format("sequence {}", i);
+        q.prompt.assign(text.begin() + 11 * i, text.end() - 17 * i);
+        q.tokens = 24 + i % 5 * 6;   // they end at different steps: many numbers of requests have their turn
+        q.join = i % 4 == 3 ? i / 4 : 0;
+        q.sample = params(i % 8 == 5 ? 0.7f : 0.0f, static_cast<uint32_t>(i));
+        must(m.use(i), "use");
+        q.alone.push_back(start(m, q));
+        plain[i].resize(kSeen);
+        if (m.has_drafter()) alone[i] = drafts_of(m);
+        q.lead.push_back(lead(m, q));
+        while (static_cast<int>(q.alone.size()) < q.tokens + 2) {
+            q.alone.push_back(must(m.step(), "step"));
+            q.lead.push_back(lead(m, q));
+            if (q.alone.size() <= kSeen) must(m.logits(plain[i][q.alone.size() - 1]), "logits");
+            if (static_cast<int>(q.alone.size()) == q.tokens) must(m.logits(q.logits), "logits");
+        }
+    }
+    if (m.has_drafter()) {
+        std::vector<int> ask;
+        for (int i = 0; i < n; ++i) must(m.use(i), "use"), start(m, seqs[i]), ask.push_back(i);
+        int same = 0, asked = 0;
+        for (const int count : {n, 9, 17}) {
+            must(m.draft(std::span<const int>(ask).first(static_cast<size_t>(count)), out), "draft");
+            for (int i = 0; i < count; ++i, ++asked) same += same_drafts(out[i], alone[i]);
+        }
+        check(same == asked, std::format("draft model: passes for {}, 9 and 17 slots draft as alone, {} of {}", n, same, asked));
+    }
+    {   // the greedy ones' own tokens as drafts, in verify steps of one sequence and in steps of all
+        std::vector<int> who;
+        for (int i = 0; i < n; ++i)
+            if (seqs[i].sample.temperature <= 0) who.push_back(i);
+        std::vector<double> d[3];
+        for (const int i : who) {
+            std::vector<int32_t> got;
+            must(m.use(i), "use");
+            start(m, seqs[i]);
+            must(m.verify(std::span(seqs[i].alone).subspan(1, kSeen - 2), got), "verify");
+            for (size_t r = 0; r < got.size(); ++r) must(m.batch_logits(static_cast<int>(r), l), "batch_logits"), d[0].push_back(rms(plain[i][1 + r], l));
+        }
+        for (const int each : {1, 2}) {
+            std::vector<size_t> at(who.size(), 1);
+            for (const int i : who) must(m.use(i), "use"), start(m, seqs[i]);
+            for (int step = 0; step < 8; ++step) {
+                std::vector<nh::BatchPart> parts(who.size());
+                int rows = each * static_cast<int>(who.size());
+                for (size_t a = 0; a < who.size(); ++a) {   // to a number of rows there is a graph for
+                    const bool less = each > 1 && !nh::batch_graph(rows, static_cast<int>(who.size()));
+                    rows -= less;
+                    parts[a].slot = who[a], parts[a].drafts = std::span(seqs[who[a]].alone).subspan(at[a], static_cast<size_t>(each - 1 - less));
+                    must(m.set_next(who[a], seqs[who[a]].alone[at[a] - 1]), "set_next");
+                }
+                must(m.batch(parts), "batch");
+                for (size_t a = 0; a < who.size(); ++a)
+                    for (int r = 0; r <= parts[a].kept; ++r) must(m.batch_logits(parts[a].row0 + r, l), "batch_logits"), d[each].push_back(rms(plain[who[a]][at[a]++], l));
+            }
+        }
+        for (auto& v : d) std::sort(v.begin(), v.end());
+        auto at = [&](int k, size_t percent) { return d[k][d[k].size() * percent / 100]; };
+        check(at(1, 50) < 1.5 * at(0, 50) && at(2, 50) < 1.5 * at(0, 50) && at(1, 95) < 1.5 * at(0, 95) && at(2, 95) < 1.5 * at(0, 95),
+              std::format("logits from the plain step's (RMS), median and 95 %: verify steps of one sequence {:.1e} {:.1e}, steps of {} sequences {:.1e} {:.1e}, with a draft each {:.1e} {:.1e}",
+                          at(0, 50), at(0, 95), who.size(), at(1, 50), at(1, 95), at(2, 50), at(2, 95)));
+    }
+    together(m, seqs, nh::kMaxSlots, 0, -1, "no drafts", false, kNearTieMany);
+    together(m, seqs, nh::kBatchRows, 6, 3, "drafts, up to 128 rows", false, kNearTieMany);
+    switching(m, seqs);
+}
+
 int bench(nh::Model& m, const std::vector<std::vector<int32_t>>& texts, int context, int most) {
     // Every slot reads a text from another place, and its drafts are the text that follows: rows of different content,
     // which is what decides how many experts a step reads.
@@ -378,10 +486,10 @@ int bench(nh::Model& m, const std::vector<std::vector<int32_t>>& texts, int cont
     double sum = 0;
     int sums = 0;
     size_t at = 0;
-    for (int slots : {2, 3, 4, 6, 8}) {
+    for (int slots : {2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32}) {
         if (slots > m.slots()) break;
         for (int rows = slots; rows <= most; ++rows) {
-            if (!nh::batch_graph(rows) || (rows < 8 && rows != slots)) continue;
+            if (!nh::batch_graph(rows, slots) || (rows < 8 && rows != slots)) continue;
             std::vector<nh::BatchPart> parts(static_cast<size_t>(slots));
             std::vector<double> ms;
             for (int i = 0; i < (rows > 8 ? 17 : 33); ++i) {
@@ -420,11 +528,16 @@ int main(int argc, char** argv) {
     const std::vector<int32_t> text = read_ids(ids_path.c_str());
     if (text.size() < 1000) { std::printf("FAIL  cannot read %s\n", ids_path.c_str()); return 1; }
     const bool benching = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
-    const int context = argc > 2 ? std::atoi(argv[2]) : 1400;
+    const int context = benching && argc > 2 ? std::atoi(argv[2]) : 1400;
     nh::ModelOptions opt;
     opt.dir = model::dev_model_dir();
+    opt.out8 = model::dev_outputs_8bit();
     opt.max_ctx = benching ? std::max(8192, context + 2048) : 8192;
-    opt.slots = 8;
+    const bool many = argc > 1 && std::strcmp(argv[1], "--many") == 0;
+    const char* slots = std::getenv("CASCADE3_TEST_SLOTS");
+    opt.kv_on_demand = argc > 1 && std::strcmp(argv[1], "--demand") == 0;
+    if (opt.kv_on_demand) opt.max_ctx = 1048576;
+    opt.slots = many ? nh::kMaxSlots : slots ? std::atoi(slots) : 8;
     const std::string folder = model::dev_drafter_dir();
     if (!std::getenv("CASCADE3_NO_DRAFTER") && std::filesystem::exists(std::filesystem::path(folder) / "config.json"))
         opt.draft_model = folder;
@@ -439,6 +552,12 @@ int main(int argc, char** argv) {
         for (const auto& t : texts)
             if (t.empty()) { std::printf("FAIL  cannot read the ids\n"); return 1; }
         return bench(m, texts, context, argc > 3 ? std::atoi(argv[3]) : nh::kBatchRows);
+    }
+
+    if (many) {
+        many_slots(m, text);
+        std::printf(failed ? "%d FAILED\n" : "all passed\n", failed);
+        return failed ? 1 : 0;
     }
 
     auto cut = [&](int drop) { return std::vector<int32_t>(text.begin(), text.end() - drop); };
@@ -456,9 +575,12 @@ int main(int argc, char** argv) {
     seqs[5].join = 20;
     for (Seq& q : seqs) {
         must(m.use(0), "use");
+        const bool greedy = q.sample.temperature <= 0;
         q.alone.push_back(start(m, q));
+        if (greedy) q.lead.push_back(lead(m, q));
         while (static_cast<int>(q.alone.size()) < q.tokens + 40) {
             q.alone.push_back(ruled(m, q, must(m.step(), "step")));
+            if (greedy) q.lead.push_back(lead(m, q));
             if (static_cast<int>(q.alone.size()) == q.tokens) must(m.logits(q.logits), "logits");
         }
     }
@@ -466,17 +588,12 @@ int main(int argc, char** argv) {
     together(m, seqs, 8, 0, 1, "no drafts, one dropped", true);
     together(m, seqs, 8, 3, -1, "drafts, up to 8 rows", true);
     together(m, seqs, 32, 12, -1, "drafts, up to 32 rows", false);
-    together(m, seqs, nh::kBatchRows, 20, -1, "drafts, up to 64 rows", false);
+    together(m, seqs, nh::kBatchRows, 40, -1, "drafts, up to 128 rows", false);
     switching(m, seqs);
 
     // More than 8 rows are close, not equal: how close, beside a wide verify step of one sequence.
     {
         constexpr int kRows = 16;
-        auto rms = [](const std::vector<float>& a, const std::vector<float>& b) {
-            double e = 0, n = 0;
-            for (size_t i = 0; i < a.size(); ++i) e += (a[i] - b[i]) * static_cast<double>(a[i] - b[i]), n += a[i] * static_cast<double>(a[i]);
-            return std::sqrt(e / n);
-        };
         std::vector<float> plain[2][kRows], l;
         for (int i = 0; i < 2; ++i) {
             must(m.use(i), "use");
