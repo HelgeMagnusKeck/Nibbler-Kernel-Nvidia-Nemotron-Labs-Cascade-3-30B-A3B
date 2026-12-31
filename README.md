@@ -1,6 +1,6 @@
-<h1><img src="docs/readme/title.svg" width="1027" height="56" alt="Nibbler Kernel, Nemotron Cascade-3 (Preview). CUDA engine for the Nibbler server · RTX Spark, DGX Spark, RTX 4070 · nvidia/Nemotron-Labs-Cascade-3-30B-A3B"></h1>
+<h1><img src="docs/readme/title.svg" width="1027" height="56" alt="Nibbler Kernel, Nemotron Cascade-3. CUDA engine for the Nibbler server · RTX Spark, DGX Spark, RTX 4070 · nvidia/Nemotron-Labs-Cascade-3-30B-A3B"></h1>
 
-**Kernel for the [Nibbler Server](https://github.com/HelgeMagnusKeck/Nibbler).** Runs Nemotron-Labs-Cascade-3 30B A3B on NVIDIA N1X, GB10 and RTX 4070 laptops. A preview.
+**Kernel for the [Nibbler Server](https://github.com/HelgeMagnusKeck/Nibbler).** Runs Nemotron-Labs-Cascade-3 30B A3B on NVIDIA N1X, GB10 and RTX 4070 laptops.
 
 <p align="center">
   <img src="docs/readme/stats.svg" alt="Nibbler kernel for Nemotron Cascade-3: Cascade-3 NVFP4 NVIDIA&#x27;s Nemotron 30B A3B; RTX Spark N1X laptops, Windows on Arm; DGX Spark GB10, Linux (DGX OS); RTX 4070 8 GB laptops with an Intel or AMD CPU. Speeds: 949 tok/s rewriting a C++ file (C# 390, JavaScript 270); 443 tok/s editing a file like an agent (C++, C# and JavaScript: 355-443); 186 tok/s writing new code, one request (183-186 in the three languages); 676 tok/s 32 requests at once, in total (392 with 8, 305 with 4); 21,083 tok/s prefill of a 16K prompt (15,528 at 64K, 11,527 at 128K); 297 tok/s mean speed of 15 writing tests (prose: 149, mean of 6). nvidia/Nemotron-Labs-Cascade-3-30B-A3B: 0.182 KL vs BF16, nats (same top token 83.5 %); 1M context (20.3 GB with 256K)" width="100%">
